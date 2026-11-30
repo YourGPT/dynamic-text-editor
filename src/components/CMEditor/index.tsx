@@ -746,18 +746,9 @@ export const CMEditor = memo(
             console.log("[CMEditor] No maxCharCount in input handler, allowing default paste");
             return false;
           },
-          blur: () => {
-            if (onBlur) {
-              onBlur({ target: { value: viewRef.current?.state?.doc?.toString() || "" } });
-            }
-            return false;
-          },
-          keydown: (event) => {
-            if (onKeyDown) {
-              onKeyDown(event);
-            }
-            return false;
-          },
+          // blur and keydown are handled only in eventHandlersCompartment, which is reconfigured when the props
+          // change. Handlers here are created once at mount, so a copy here would call the first render's
+          // onBlur/onKeyDown on every event, on top of the current ones.
         }),
 
         // Add a state field to enforce the character limit
