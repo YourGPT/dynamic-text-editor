@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useMemo, memo, forwardRef, useImperativeHandle } from "react";
-import { createRoot } from "react-dom/client";
 import { styled } from "styled-components";
 import { EditorState, StateField, Transaction, Compartment } from "@codemirror/state";
 import { EditorView, Decoration, DecorationSet, keymap, WidgetType } from "@codemirror/view";
-import { autocompletion, CompletionContext, startCompletion, completionKeymap } from "@codemirror/autocomplete";
+import { autocompletion, startCompletion, completionKeymap } from "@codemirror/autocomplete";
+import { categoryField, createCompletionSource, EditorSuggestion, menuHeaderPlugin, openPickerOnClick, renderMenuOption, shouldOpenMenu } from "./completion";
+import { buildTemplateConfig, templateConfigFacet, templateIssuesField } from "./validator";
 import { syntaxHighlighting, HighlightStyle } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
@@ -12,12 +13,26 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 const autocompleteCompartment = new Compartment();
 const eventHandlersCompartment = new Compartment();
 const changeListenerCompartment = new Compartment();
+const templateConfigCompartment = new Compartment();
+
+// The {{ dropdown: search header, categories, and the timezone / date-format pickers
+function menuAutocompletion(suggestions: EditorSuggestion[]) {
+  return autocompletion({
+    override: [createCompletionSource(suggestions)],
+    activateOnTyping: true,
+    closeOnBlur: false,
+    maxRenderedOptions: 500,
+    addToOptions: [{ render: renderMenuOption, position: 20 }],
+    icons: false,
+  });
+}
 
 interface CMEditorProps {
   value: string;
   onChange: (value: string) => void;
-  suggestions: Array<{ value: string; label?: string; description?: string; link?: string }>;
+  suggestions: EditorSuggestion[];
   placeholder?: string;
+  validate?: boolean; // Underline broken {{ }} tags (default true)
   className?: string;
   onBlur?: (event: { target: { value: string } }) => void;
   onKeyDown?: (event: KeyboardEvent) => void;
@@ -89,205 +104,12 @@ const variableField = StateField.define<DecorationSet>({
   },
 });
 
-// React component for suggestion item
-const SuggestionItem = ({ label, detail, link }: { label: string; detail?: string; link?: string }) => {
-  const handleLinkClick = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (link) {
-      // Open link in new tab
-      window.open(link, "_blank", "noopener,noreferrer");
-    }
-  };
-
-  return (
-    <div className="cm-suggestion-item">
-      <div className="cm-suggestion-left">
-        <div className="cm-suggestion-label">{label}</div>
-        {detail && <div className="cm-suggestion-description">{detail}</div>}
-      </div>
-      {link && (
-        <div className="cm-suggestion-right">
-          <a
-            href={link}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={handleLinkClick}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-          >
-            Docs
-          </a>
-        </div>
-      )}
-    </div>
-  );
-};
-
-// React component for suggestion tooltip (hover)
-// const SuggestionInfo = ({ label, detail, link }: { label: string; detail?: string; link?: string }) => {
-//   return (
-//     <div className="cm-suggestion-info">
-//       <div className="cm-suggestion-info-label">{label}</div>
-//       {detail && <div>{detail}</div>}
-//       {link && (
-//         <div>
-//           <a href={link} target="_blank" rel="noopener noreferrer">
-//             {link}
-//           </a>
-//         </div>
-//       )}
-//     </div>
-//   );
-// };
-
-// Create a completion source for variables
-function variableCompletionSource(context: CompletionContext, suggestions: Array<{ value: string; label?: string; description?: string; link?: string }>) {
-  // First try to match a cursor position inside an existing {{}} pattern
-  const line = context.state.doc.lineAt(context.pos);
-  const lineText = line.text;
-  const cursorPosInLine = context.pos - line.from;
-
-  // Look for {{ before the cursor and }} after the cursor on the current line
-  let varStartIndex = -1;
-  let varEndIndex = -1;
-
-  // Find the closest {{ before the cursor
-  for (let i = cursorPosInLine - 1; i >= 0; i--) {
-    if (lineText.substring(i, i + 2) === "{{") {
-      varStartIndex = i;
-      break;
-    }
-  }
-
-  // Find the closest }} after the cursor
-  if (varStartIndex >= 0) {
-    for (let i = cursorPosInLine; i < lineText?.length - 1; i++) {
-      if (lineText.substring(i, i + 2) === "}}") {
-        varEndIndex = i;
-        break;
-      }
-    }
-  }
-
-  // If we found {{ before and }} after, we're inside a variable
-  if (varStartIndex >= 0 && varEndIndex >= 0) {
-    // We're inside a {{}} pattern, show suggestions and replace only the content
-    const from = line.from + varStartIndex + 2; // Position after {{
-    const to = line.from + varEndIndex; // Position before }}
-
-    return {
-      from,
-      to,
-      options: suggestions.map((s) => ({
-        label: s.label || s.value,
-        detail: s.description || "",
-        apply: s.value, // Just replace what's between {{ and }}
-        boost: 1,
-        // Store source object for use in the renderer
-        source: {
-          value: s.value,
-          label: s.label || s.value,
-          description: s.description || "",
-          link: s.link,
-        },
-      })),
-    };
-  }
-
-  // Fall back to the original pattern-matching logic
-  const word = context.matchBefore(/\{\{([^}]*)$/);
-  if (!word) return null;
-
-  // Show suggestions for any text after {{ (including empty)
-  return {
-    from: word.from + 2, // Position after '{{'
-    options: suggestions.map((s) => ({
-      label: s.value,
-      detail: s.description || "",
-      apply: `${s.value}}}`,
-      boost: 1,
-      // Store source object for use in the renderer
-      source: {
-        value: s.value,
-        label: s.label || s.value,
-        description: s.description || "",
-        link: s.link,
-      },
-    })),
-  };
-}
-
-// Render function for suggestion items using React
-function renderSuggestionItem(completion: { label: string; detail?: string; source?: { link?: string; value?: string } }) {
-  // Create DOM container
-  const container = document.createElement("div");
-
-  // Create React root and render component
-  const root = createRoot(container);
-  root.render(<SuggestionItem label={completion.label} detail={completion.detail} link={completion.source?.link} />);
-
-  return container;
-}
-
 // Check the current document position for {{ pattern and show suggestions if found
 function checkForVariableStart(view: EditorView) {
-  const pos = view.state.selection.main.from;
-  const line = view.state.doc.lineAt(pos);
-  const lineStart = line.from;
-  const lineText = line.text;
-  const cursorPosInLine = pos - lineStart;
-
-  // Case 1: Check if we're inside {{}}
-  let varStartIndex = -1;
-  let varEndIndex = -1;
-
-  // Find the closest {{ before the cursor
-  for (let i = cursorPosInLine - 1; i >= 0; i--) {
-    if (lineText.substring(i, i + 2) === "{{") {
-      varStartIndex = i;
-      break;
-    }
-  }
-
-  // Find the closest }} after the cursor
-  if (varStartIndex >= 0) {
-    for (let i = cursorPosInLine; i < lineText?.length - 1; i++) {
-      if (lineText.substring(i, i + 2) === "}}") {
-        varEndIndex = i;
-        break;
-      }
-    }
-  }
-
-  // If we're inside {{}} pattern, show suggestions
-  if (varStartIndex >= 0 && varEndIndex >= 0) {
+  if (shouldOpenMenu(view.state, view.state.selection.main.head)) {
     startCompletion(view);
     return true;
   }
-
-  // Case 2: Check for unclosed {{ pattern
-  let varStart = -1;
-  for (let i = cursorPosInLine - 1; i >= 0; i--) {
-    if (lineText.substring(i, i + 2) === "{{") {
-      varStart = i;
-      break;
-    }
-  }
-
-  // If we found {{ and it's not at the end of a completed variable
-  if (varStart >= 0) {
-    const afterVarStart = lineText.substring(varStart);
-    if (!afterVarStart.match(/\}\}/)) {
-      // No closing }} found after {{, so we're in a variable declaration
-      startCompletion(view);
-      return true;
-    }
-  }
-
   return false;
 }
 
@@ -319,7 +141,7 @@ function placeholderExtension(placeholder: string) {
 
 // Convert to memoized component with explicit props comparison and forward ref
 export const CMEditor = memo(
-  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed }, ref) => {
+  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true }, ref) => {
     const editorRef = useRef<HTMLDivElement>(null);
     const viewRef = useRef<EditorView | null>(null);
     const initializedRef = useRef(false);
@@ -557,20 +379,14 @@ export const CMEditor = memo(
         ),
 
         // Custom autocompletion in a compartment for easy reconfiguration
-        autocompleteCompartment.of(
-          autocompletion({
-            override: [(ctx) => variableCompletionSource(ctx, enhancedSuggestions)],
-            activateOnTyping: true,
-            closeOnBlur: false,
-            addToOptions: [
-              {
-                render: renderSuggestionItem,
-                position: 20,
-              },
-            ],
-            icons: false,
-          })
-        ),
+        autocompleteCompartment.of(menuAutocompletion(enhancedSuggestions)),
+        categoryField,
+        menuHeaderPlugin,
+        openPickerOnClick,
+
+        // Underlines for broken {{ }} tags, and clickable timezone / format values
+        templateConfigCompartment.of(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate))),
+        templateIssuesField,
 
         // Update parent on changes - in a compartment so it can be reconfigured when onChange changes
         changeListenerCompartment.of(
@@ -875,24 +691,16 @@ export const CMEditor = memo(
     useEffect(() => {
       if (!viewRef.current || !isInitialized) return;
 
-      const newAutocomplete = autocompletion({
-        override: [(ctx) => variableCompletionSource(ctx, enhancedSuggestions)],
-        activateOnTyping: true,
-        closeOnBlur: false,
-        addToOptions: [
-          {
-            render: renderSuggestionItem,
-            position: 20,
-          },
-        ],
-        icons: false,
-      });
+      const newAutocomplete = menuAutocompletion(enhancedSuggestions);
 
       // Update only the autocompletion part using the compartment
       viewRef.current.dispatch({
-        effects: autocompleteCompartment.reconfigure(newAutocomplete),
+        effects: [
+          autocompleteCompartment.reconfigure(newAutocomplete),
+          templateConfigCompartment.reconfigure(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate))),
+        ],
       });
-    }, [enhancedSuggestions, isInitialized]); // Only when suggestions change
+    }, [enhancedSuggestions, validate, isInitialized]); // Only when suggestions change
 
     // Update content when value prop changes with safer selection handling
     useEffect(() => {
@@ -1001,7 +809,8 @@ export const CMEditor = memo(
       prevProps.multiLine === nextProps.multiLine &&
       prevProps.wordBreak === nextProps.wordBreak &&
       JSON.stringify(prevProps.suggestions) === JSON.stringify(nextProps.suggestions) &&
-      prevProps.maxCharCount === nextProps.maxCharCount
+      prevProps.maxCharCount === nextProps.maxCharCount &&
+      prevProps.validate === nextProps.validate
     );
   }
 );
@@ -1134,6 +943,41 @@ const EditorContainer = styled.div`
     /* font-weight: 500; */
   }
 
+  /* Broken {{ }} tags (hover shows the reason) */
+  .cm-template-error {
+    color: hsl(0 72% 45%);
+    background-color: hsl(0 84% 60% / 0.12);
+    border-radius: 2px;
+    text-decoration: underline wavy hsl(0 84% 60%);
+    text-decoration-skip-ink: none;
+    text-underline-offset: 3px;
+  }
+  .cm-template-warning {
+    color: hsl(30 90% 38%);
+    background-color: hsl(38 92% 50% / 0.12);
+    border-radius: 2px;
+    text-decoration: underline wavy hsl(38 92% 50%);
+    text-decoration-skip-ink: none;
+    text-underline-offset: 3px;
+  }
+  /* A wrong variable shows red even though it's also clickable */
+  .cm-template-error .cm-picker-value,
+  .cm-template-error.cm-picker-value {
+    border-bottom-color: hsl(0 84% 60% / 0.6);
+  }
+
+  /* timezone='…' / format='…' values open a picker on click */
+  .cm-picker-value {
+    cursor: pointer;
+    border-bottom: 1px dashed hsl(var(--primary) / 0.6);
+    border-radius: 2px;
+
+    &:hover {
+      background-color: hsl(var(--primary) / 0.15);
+      border-bottom-style: solid;
+    }
+  }
+
   .cm-placeholder {
     color: hsl(var(--foreground) / 0.5);
     pointer-events: none;
@@ -1158,14 +1002,194 @@ const EditorContainer = styled.div`
     white-space: pre-wrap;
   }
 
+  && .cm-tooltip.cm-tooltip-autocomplete {
+    max-height: none;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    width: 360px;
+    max-width: calc(100vw - 24px);
+    border-radius: 8px;
+  }
+
+  .cm-menu-header {
+    padding: 8px 8px 6px;
+    border-bottom: 1px solid hsl(var(--border));
+    background-color: hsl(var(--background));
+  }
+
+  .cm-menu-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border: 1px solid hsl(var(--border));
+    border-radius: 6px;
+    font-size: 13px;
+    color: hsl(var(--foreground) / 0.5);
+
+    svg {
+      flex-shrink: 0;
+    }
+  }
+
+  .cm-menu-query {
+    flex: 1;
+    color: hsl(var(--foreground));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cm-menu-placeholder {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cm-menu-count {
+    font-size: 11px;
+    padding: 0 6px;
+    border-radius: 9999px;
+    background-color: hsl(var(--foreground) / 0.06);
+  }
+
+  .cm-menu-chips-row {
+    position: relative;
+    margin-top: 6px;
+  }
+
+  .cm-menu-chips-arrow {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 1;
+    width: 28px;
+    padding: 0;
+    border: none;
+    font: inherit;
+    font-size: 18px;
+    line-height: 1;
+    color: hsl(var(--foreground) / 0.7);
+    cursor: pointer;
+
+    &:hover {
+      color: hsl(var(--primary));
+    }
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  .cm-menu-chips-arrow-left {
+    left: 0;
+    text-align: left;
+    background: linear-gradient(to right, hsl(var(--background)) 55%, transparent);
+  }
+
+  .cm-menu-chips-arrow-right {
+    right: 0;
+    text-align: right;
+    background: linear-gradient(to left, hsl(var(--background)) 55%, transparent);
+  }
+
+  .cm-menu-chips {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
+  .cm-menu-chip {
+    flex-shrink: 0;
+    font: inherit;
+    font-size: 12px;
+    line-height: 1;
+    padding: 5px 8px;
+    border: 1px solid hsl(var(--border));
+    border-radius: 9999px;
+    background: transparent;
+    color: hsl(var(--foreground) / 0.7);
+    cursor: pointer;
+
+    &:hover {
+      background-color: hsl(var(--primary) / 0.08);
+    }
+  }
+
+  .cm-menu-chip-active {
+    border-color: hsl(var(--primary));
+    background-color: hsl(var(--primary) / 0.1);
+    color: hsl(var(--primary));
+  }
+
+  .cm-menu-hint {
+    margin-top: 4px;
+    font-size: 11px;
+    color: hsl(var(--foreground) / 0.5);
+  }
+
   .cm-tooltip-autocomplete {
     & > ul {
       font-family: inherit;
-      max-height: 380px;
-      width: 320px;
+      max-height: 320px;
+      width: 100%;
+      min-width: 0;
       overflow-y: auto;
       padding: 4px 0;
       white-space: pre-wrap;
+    }
+
+    & > ul > completion-section {
+      display: block;
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      padding: 6px 10px 4px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      color: hsl(var(--foreground) / 0.5);
+      background-color: hsl(var(--background));
+      border-bottom: none;
+    }
+
+    .cm-suggestion-meta {
+      font-size: 12px;
+      color: hsl(var(--foreground) / 0.55);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cm-suggestion-format .cm-suggestion-meta {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+
+    .cm-suggestion-badge {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+      color: hsl(var(--foreground) / 0.6);
+      background-color: hsl(var(--foreground) / 0.06);
+    }
+
+    .cm-suggestion-current-tag {
+      margin-left: 6px;
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      vertical-align: 1px;
+      color: hsl(var(--primary));
+      background-color: hsl(var(--primary) / 0.1);
     }
 
     .cm-completionLabel {
@@ -1192,10 +1216,16 @@ const EditorContainer = styled.div`
 
     .cm-suggestion-left {
       flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .cm-suggestion-right {
       margin-left: 8px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
 
       a {
         font-size: 12px;

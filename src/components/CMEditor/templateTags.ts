@@ -1,0 +1,196 @@
+// Small, dependency-free parser for the {{ }} tags in the editor text. Shared by the
+// pickers (to find the timezone='…' / format='…' value under the cursor) and the validator.
+
+export interface TemplateTag {
+  /** Position of the opening {{ (or {{{) */
+  from: number;
+  /** Position just after the closing }} (or }}}), or where the unclosed tag stops */
+  to: number;
+  /** Start / end of the text between the braces */
+  contentFrom: number;
+  contentTo: number;
+  /** {{{ … }}} (unescaped output) */
+  triple: boolean;
+  /** false when the closing braces are missing */
+  closed: boolean;
+  content: string;
+}
+
+/** Find every {{ … }} / {{{ … }}} tag in the text, including unclosed ones. */
+export function scanTags(text: string): TemplateTag[] {
+  const tags: TemplateTag[] = [];
+  let i = text.indexOf("{{");
+  while (i !== -1) {
+    const triple = text[i + 2] === "{";
+    const openLen = triple ? 3 : 2;
+    const closeStr = triple ? "}}}" : "}}";
+    const nextOpen = text.indexOf("{{", i + openLen);
+    const close = text.indexOf(closeStr, i + openLen);
+
+    if (close === -1 || (nextOpen !== -1 && nextOpen < close)) {
+      // Unclosed: it runs to the end of the line (or the next tag, if that comes first)
+      const lineEnd = text.indexOf("\n", i);
+      const stops = [lineEnd, nextOpen, text.length].filter((n) => n !== -1);
+      const end = Math.min(...stops);
+      tags.push({ from: i, to: end, contentFrom: i + openLen, contentTo: end, triple, closed: false, content: text.slice(i + openLen, end) });
+      i = nextOpen;
+      continue;
+    }
+
+    tags.push({ from: i, to: close + closeStr.length, contentFrom: i + openLen, contentTo: close, triple, closed: true, content: text.slice(i + openLen, close) });
+    i = text.indexOf("{{", close + closeStr.length);
+  }
+  return tags;
+}
+
+/** First word of a tag, without a leading # or / (e.g. "#eq a b" -> "eq"). */
+export function tagHelperName(content: string): string {
+  return content.trim().replace(/^[#/^]/, "").split(/[\s(]/)[0] || "";
+}
+
+export interface TagArgument {
+  name: string;
+  /** Absolute positions of the value between the quotes */
+  valueFrom: number;
+  valueTo: number;
+  value: string;
+  quoteClosed: boolean;
+}
+
+/** Named arguments like format='…' timezone="…" inside a tag, with absolute positions. */
+export function tagArguments(tag: TemplateTag): TagArgument[] {
+  const args: TagArgument[] = [];
+  const re = /([A-Za-z_]\w*)\s*=\s*(['"])/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(tag.content)) !== null) {
+    const quote = m[2];
+    const valueStart = m.index + m[0].length;
+    const closeIdx = tag.content.indexOf(quote, valueStart);
+    const valueEnd = closeIdx === -1 ? tag.content.length : closeIdx;
+    args.push({
+      name: m[1],
+      valueFrom: tag.contentFrom + valueStart,
+      valueTo: tag.contentFrom + valueEnd,
+      value: tag.content.slice(valueStart, valueEnd),
+      quoteClosed: closeIdx !== -1,
+    });
+    re.lastIndex = closeIdx === -1 ? tag.content.length : closeIdx + 1;
+  }
+  return args;
+}
+
+/** The tag text with quoted strings blanked out (same length), so checks don't look inside text */
+export function blankStrings(content: string): string {
+  return content.replace(/(['"])(?:(?!\1).)*\1?/g, (m) => " ".repeat(m.length));
+}
+
+export interface NamedArgument {
+  name: string;
+  /** Absolute positions of the whole name=value */
+  from: number;
+  to: number;
+  /** The value as written: 'dddd' (quotes kept), CONTACT.created_at, (sub …), or "" when missing */
+  raw: string;
+}
+
+/** Every name=value in a tag, whether the value is quoted, a variable or a (sub expression) */
+export function tagNamedArguments(tag: TemplateTag): NamedArgument[] {
+  const code = blankStrings(tag.content);
+  const args: NamedArgument[] = [];
+  // Find "name=" in the blanked text, but skip spaces and read the value in the real text:
+  // in the blanked text a quoted value is all spaces and would be swallowed as whitespace
+  const re = /([A-Za-z_]\w*)\s*=/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(code)) !== null) {
+    let valueStart = m.index + m[0].length;
+    valueStart += (tag.content.slice(valueStart).match(/^\s*/) || [""])[0].length;
+    const value = tag.content.slice(valueStart).match(/^('(?:[^'\\]|\\.)*'?|"(?:[^"\\]|\\.)*"?|\([^)]*\)?|[^\s)]+)/);
+    const end = valueStart + (value ? value[0].length : 0);
+    args.push({ name: m[1], from: tag.contentFrom + m.index, to: tag.contentFrom + end, raw: value ? value[0] : "" });
+    re.lastIndex = Math.max(end, re.lastIndex);
+  }
+  return args;
+}
+
+export interface VariableToken {
+  /** Absolute positions of the variable, e.g. CONTACT.country */
+  from: number;
+  to: number;
+  value: string;
+}
+
+/** Variable paths like CONTACT.country inside a tag (text in quotes is skipped) */
+export function tagVariables(tag: TemplateTag): VariableToken[] {
+  const code = blankStrings(tag.content);
+  const tokens: VariableToken[] = [];
+  const re = /[A-Za-z_]\w*\.[\w.]*/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(code)) !== null) {
+    const from = tag.contentFrom + m.index;
+    tokens.push({ from, to: from + m[0].length, value: m[0] });
+  }
+  return tokens;
+}
+
+/** Values given without a name after the helper, like CONTACT.created_at in {{date CONTACT.created_at}} */
+export function tagPositionalArguments(tag: TemplateTag): VariableToken[] {
+  const chars = tag.content.split("");
+  for (const a of tagNamedArguments(tag)) {
+    for (let i = a.from - tag.contentFrom; i < a.to - tag.contentFrom; i++) chars[i] = " ";
+  }
+  const rest = chars.join("");
+  const head = rest.match(/^\s*~?\s*[#^]?\s*[A-Za-z_]\w*/); // the helper name itself
+  const tokens: VariableToken[] = [];
+  const re = /'(?:[^'\\]|\\.)*'?|"(?:[^"\\]|\\.)*"?|\([^)]*\)?|[^\s()~]+/g;
+  re.lastIndex = head ? head[0].length : 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rest)) !== null) {
+    const from = tag.contentFrom + m.index;
+    tokens.push({ from, to: from + m[0].length, value: m[0] });
+  }
+  return tokens;
+}
+
+/** True when the variable starts with a known group (CONTACT, FLOW…), in any letter case */
+export function hasKnownRoot(value: string, roots: string[]): boolean {
+  const root = value.split(".")[0].toLowerCase();
+  return roots.some((r) => r.toLowerCase() === root);
+}
+
+/** Helpers whose timezone/format values get a picker */
+export const DATE_HELPERS = ["date", "day"];
+
+export interface PickerTarget {
+  kind: "timezone" | "format";
+  helper: string;
+  valueFrom: number;
+  valueTo: number;
+  value: string;
+  /** timezone='…' from the same tag, used for the format preview */
+  timezone?: string;
+}
+
+/**
+ * If the cursor is inside the timezone='…' or format='…' value of a {{date}} / {{day}} tag,
+ * return that value's position. Only looks at the cursor's line, since tags don't span lines.
+ */
+export function findPickerTarget(lineText: string, lineFrom: number, pos: number): PickerTarget | null {
+  const tags = scanTags(lineText);
+  for (const t of tags) {
+    const tag = { ...t, from: t.from + lineFrom, to: t.to + lineFrom, contentFrom: t.contentFrom + lineFrom, contentTo: t.contentTo + lineFrom };
+    if (pos < tag.contentFrom || pos > tag.contentTo) continue;
+    const helper = tagHelperName(tag.content);
+    if (!DATE_HELPERS.includes(helper)) return null;
+    const args = tagArguments(tag);
+    const tz = args.find((a) => a.name === "timezone")?.value;
+    for (const a of args) {
+      // day always prints the weekday, so only date gets the format picker
+      const pickable = a.name === "timezone" || (a.name === "format" && helper === "date");
+      if (pickable && pos >= a.valueFrom && pos <= a.valueTo) {
+        return { kind: a.name as PickerTarget["kind"], helper, valueFrom: a.valueFrom, valueTo: a.valueTo, value: a.value, timezone: tz };
+      }
+    }
+    return null;
+  }
+  return null;
+}
