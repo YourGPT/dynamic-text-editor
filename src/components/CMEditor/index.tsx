@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useMemo, memo, forwardRef, useImperativeHandle } from "react";
 import { styled } from "styled-components";
-import { EditorState, StateField, Transaction, Compartment } from "@codemirror/state";
+import { Annotation, EditorSelection, EditorState, Prec, StateField, Transaction, TransactionSpec, Compartment } from "@codemirror/state";
 import { EditorView, Decoration, DecorationSet, keymap, ViewPlugin, WidgetType } from "@codemirror/view";
 import { autocompletion, startCompletion, completionKeymap, completionStatus, closeCompletion } from "@codemirror/autocomplete";
 import { categoryField, createCompletionSource, EditorSuggestion, menuHeaderPlugin, menuSearchField, openPickerOnClick, renderMenuOption, shouldOpenMenu } from "./completion";
@@ -12,7 +12,8 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirro
 
 // Define compartments for reconfigurable extensions
 const autocompleteCompartment = new Compartment();
-const eventHandlersCompartment = new Compartment();
+const placeholderCompartment = new Compartment();
+const lineWrapCompartment = new Compartment();
 const changeListenerCompartment = new Compartment();
 const templateConfigCompartment = new Compartment();
 const aiEditCompartment = new Compartment();
@@ -22,31 +23,99 @@ const sendToChatCompartment = new Compartment();
 // which are outside the text area, so a blur of the text doesn't mean the user left. This calls onLeave
 // once focus has settled outside the editor and all its popups (a click elsewhere, Tab, another window).
 // It listens on the whole editor: CodeMirror's own event handlers only see events from the text area.
-function focusLeaveWatcher(onLeave: (view: EditorView) => void) {
+function focusLeaveWatcher(onLeave: (view: EditorView) => void, leaveOnDestroy = false) {
   return ViewPlugin.fromClass(
     class {
       private destroyed = false;
+      private pending = false;
+      // A removed element sends no focusout, so this stays true when the editor is removed while focused
+      private hasFocus: boolean;
       constructor(private view: EditorView) {
+        this.hasFocus = view.dom.contains(document.activeElement);
+        view.dom.addEventListener("focusin", this.onFocusIn);
         view.dom.addEventListener("focusout", this.onFocusOut);
       }
+      private onFocusIn = () => {
+        this.hasFocus = true;
+      };
       private onFocusOut = (event: FocusEvent) => {
         const next = event.relatedTarget as Node | null;
         if (next && this.view.dom.contains(next)) return;
+        this.pending = true;
         // After the focus change is done (a click focuses its target after mousedown)
         setTimeout(() => {
-          if (this.destroyed) return;
-          if (!document.hasFocus() || !this.view.dom.contains(document.activeElement)) onLeave(this.view);
+          if (this.destroyed || !this.pending) return;
+          this.pending = false;
+          if (!document.hasFocus() || !this.view.dom.contains(document.activeElement)) {
+            this.hasFocus = false;
+            onLeave(this.view);
+          }
         });
       };
       destroy() {
         this.destroyed = true;
+        this.view.dom.removeEventListener("focusin", this.onFocusIn);
         this.view.dom.removeEventListener("focusout", this.onFocusOut);
+        // Removed while focused (e.g. a dialog closed with the cursor in it), or before the check above ran:
+        // the user did leave, so say it once
+        if (leaveOnDestroy && (this.pending || this.hasFocus)) onLeave(this.view);
       }
     }
   );
 }
 
-// The menu's search box takes focus from the editor, so the built-in close-on-blur is off. Close it
+// Marks a change that comes from the value prop, so the character limit and single-line rules (which are
+// for what the user types, pastes or asks the AI for) leave it as it is
+const externalValue = Annotation.define<boolean>();
+
+/**
+ * Applies the character limit and single-line rule to a change: line breaks become spaces in a single-line
+ * editor, and text that would go over the limit is cut to fit (selected text being replaced counts as room).
+ * Returns the transaction unchanged when it's fine.
+ */
+function limitTransaction(tr: Transaction, max: number | undefined, singleLine: boolean, onExceed: (attempted: string, kept: string) => void): Transaction | TransactionSpec {
+  if (!tr.docChanged || tr.annotation(externalValue)) return tr;
+  const specs: Array<{ from: number; to: number; insert: string }> = [];
+  tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => specs.push({ from: fromA, to: toA, insert: inserted.toString() }));
+  let flattened = false;
+  if (singleLine) {
+    for (const spec of specs) {
+      if (!spec.insert.includes("\n")) continue;
+      spec.insert = spec.insert.replace(/\n/g, " "); // same length, so the selection still fits
+      flattened = true;
+    }
+  }
+  const oldLength = tr.startState.doc.length;
+  const deleted = specs.reduce((n, spec) => n + spec.to - spec.from, 0);
+  const inserted = specs.reduce((n, spec) => n + spec.insert.length, 0);
+  const newLength = oldLength - deleted + inserted;
+  // Over the limit and growing: cut what's inserted. Text already over the limit (from the value prop) can
+  // still be edited, as long as it doesn't grow
+  const tooLong = max !== undefined && newLength > max && newLength > oldLength;
+  if (!tooLong && !flattened) return tr;
+  if (!tooLong) return { changes: specs, selection: tr.selection, effects: tr.effects, scrollIntoView: tr.scrollIntoView, annotations: userEventOf(tr) };
+
+  let room = Math.max(max! - (oldLength - deleted), deleted);
+  for (const spec of specs) {
+    let keep = spec.insert.slice(0, room);
+    if (/[\uD800-\uDBFF]$/.test(keep)) keep = keep.slice(0, -1); // don't split an emoji
+    spec.insert = keep;
+    room -= keep.length;
+  }
+  const changes = tr.startState.changes(specs);
+  const last = specs[specs.length - 1];
+  const kept = changes.apply(tr.startState.doc).toString();
+  const attempted = tr.newDoc.toString();
+  setTimeout(() => onExceed(attempted, kept));
+  return { changes, selection: EditorSelection.cursor(changes.mapPos(last.to, 1)), effects: tr.effects, scrollIntoView: true, annotations: userEventOf(tr) };
+}
+
+function userEventOf(tr: Transaction) {
+  const event = tr.annotation(Transaction.userEvent);
+  return event ? [Transaction.userEvent.of(event)] : [];
+}
+
+// The menu's search box takes focus from the editor// The menu's search box takes focus from the editor, so the built-in close-on-blur is off. Close it
 // here instead, once focus is outside the editor and its menu
 const closeMenuOnFocusOut = focusLeaveWatcher((view) => {
   if (completionStatus(view.state)) closeCompletion(view);
@@ -187,6 +256,22 @@ function placeholderExtension(placeholder: string) {
   });
 }
 
+/**
+ * Scrolls the nearest scroll box inside the editor (its own, or the container's when that has a max height)
+ * so pos is visible. Never scrolls the page.
+ */
+function scrollIntoEditorView(view: EditorView, pos: number, container: HTMLElement | null) {
+  let box: HTMLElement | null = view.scrollDOM;
+  while (box && box.scrollHeight <= box.clientHeight + 1) {
+    if (box === container) return;
+    box = box.parentElement;
+  }
+  if (!box) return;
+  const block = view.lineBlockAt(Math.min(pos, view.state.doc.length));
+  const top = view.documentTop - box.getBoundingClientRect().top + box.scrollTop + block.top;
+  if (top < box.scrollTop || top + block.height > box.scrollTop + box.clientHeight) box.scrollTop = Math.max(0, top - 24);
+}
+
 // Convert to memoized component with explicit props comparison and forward ref
 export const CMEditor = memo(
   forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true, onAIEdit, onSendToChat, sendToChatLabel = "Chat", templateRules }, ref) => {
@@ -203,6 +288,15 @@ export const CMEditor = memo(
     // Latest onBlur, called when focus leaves the editor and its popups (not when it moves into them)
     const onBlurRef = useRef(onBlur);
     onBlurRef.current = onBlur;
+    // Read by the editor's handlers on each use, so changing these props takes effect right away
+    const onKeyDownRef = useRef(onKeyDown);
+    onKeyDownRef.current = onKeyDown;
+    const maxCharCountRef = useRef(maxCharCount);
+    maxCharCountRef.current = maxCharCount;
+    const onCharLimitExceedRef = useRef(onCharLimitExceed);
+    onCharLimitExceedRef.current = onCharLimitExceed;
+    const multiLineRef = useRef(multiLine);
+    multiLineRef.current = multiLine;
     const sendToChatExtension = (on: boolean, label: string) =>
       on ? sendToChatFacet.of({ handler: (request) => sendToChatRef.current?.(request), label }) : [];
     const viewRef = useRef<EditorView | null>(null);
@@ -253,6 +347,12 @@ export const CMEditor = memo(
     // Memoize enhancedSuggestions to prevent recreating on every render
     const enhancedSuggestions = useMemo(() => suggestions.map((s) => ({ ...s, source: s })), [suggestions]);
 
+    // A press on the empty space around the text would move the focus to the page (and fire onBlur)
+    // before the click below puts it back: keep it where it is
+    const handleContainerMouseDown = (e: React.MouseEvent) => {
+      if (e.target === e.currentTarget && viewRef.current?.hasFocus) e.preventDefault();
+    };
+
     // Handle clicks on the container to focus the editor
     const handleContainerClick = (e: React.MouseEvent) => {
       const view = viewRef.current;
@@ -273,7 +373,7 @@ export const CMEditor = memo(
       const baseExtensions = [
         // Basic editor setup
         // Only apply line wrapping if not in single-line mode
-        multiLine !== false ? EditorView.lineWrapping : [],
+        lineWrapCompartment.of(multiLine !== false ? EditorView.lineWrapping : []),
         syntaxHighlighting(highlightStyle),
 
         // Add custom styling for single-line mode
@@ -297,46 +397,30 @@ export const CMEditor = memo(
         }),
 
         // Placeholder (if provided)
-        placeholder ? placeholderExtension(placeholder) : [],
+        placeholderCompartment.of(placeholder ? placeholderExtension(placeholder) : []),
 
         // History extension for undo/redo functionality
         history(),
 
-        // Add a high-priority keymap handler for Enter to ensure we catch it first
-        keymap.of([
-          {
-            key: "Enter",
-            run: (view) => {
-              // Check if adding a newline would exceed the limit
-              if (maxCharCount !== undefined) {
-                const currentLength = view.state.doc.length;
-                if (currentLength >= maxCharCount) {
-                  if (onCharLimitExceed) {
-                    const currentValue = view.state.doc.toString();
-                    onCharLimitExceed(currentValue + "\n", currentValue);
-                  }
-                  return true; // Prevent the enter key
-                }
-              }
-
-              if (onKeyDown) {
-                const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true });
-                onKeyDown(event);
-                if (event.defaultPrevented) {
-                  return true;
-                }
-              }
-
-              // If multiLine is false, always prevent new lines
-              if (multiLine === false) {
-                return true;
-              }
-
-              return false;
+        // The host's onKeyDown sees each key first and can stop the editor's own handling with preventDefault().
+        // Not while the {{ menu is open: Enter and the arrows pick from the menu then
+        Prec.highest(
+          EditorView.domEventHandlers({
+            keydown: (event, view) => {
+              if (completionStatus(view.state) === "active") return false;
+              onKeyDownRef.current?.(event);
+              return event.defaultPrevented;
             },
-            preventDefault: true,
-          },
-        ]),
+          })
+        ),
+
+        // A single-line editor takes no line breaks (pasted ones become spaces, see limitTransaction)
+        Prec.high(
+          keymap.of([
+            { key: "Enter", run: () => multiLineRef.current === false, shift: () => multiLineRef.current === false },
+            { key: "Mod-Enter", run: () => multiLineRef.current === false },
+          ])
+        ),
 
         // Ensure space key is not accidentally intercepted
         keymap.of([
@@ -359,85 +443,6 @@ export const CMEditor = memo(
         // Variable highlighting
         variableField,
 
-        // Handle events in a compartment so they can be updated when props change
-        eventHandlersCompartment.of(
-          EditorView.domEventHandlers({
-            paste: (event) => {
-              console.log("[CMEditor] Paste event triggered in eventHandlersCompartment");
-              if (maxCharCount !== undefined && viewRef.current) {
-                console.log("[CMEditor] Handling paste with maxCharCount:", maxCharCount);
-                event.preventDefault(); // Always prevent default paste
-
-                const clipboardData = event.clipboardData;
-                if (clipboardData) {
-                  const pastedText = clipboardData.getData("text");
-                  console.log("[CMEditor] Pasted text:", pastedText);
-                  const currentValue = viewRef.current.state.doc.toString();
-                  const selection = viewRef.current.state.selection.main;
-                  console.log("[CMEditor] Current selection:", { from: selection.from, to: selection.to });
-
-                  // Ensure valid selection points
-                  const safeFrom = Math.max(0, Math.min(selection.from, currentValue.length));
-                  const safeTo = Math.max(0, Math.min(selection.to, currentValue.length));
-
-                  // Calculate what the new value would be after paste
-                  const beforeSelection = currentValue.slice(0, safeFrom);
-                  const afterSelection = currentValue.slice(safeTo);
-                  const wouldBeValue = beforeSelection + pastedText + afterSelection;
-                  console.log("[CMEditor] Would be value length:", wouldBeValue.length);
-
-                  if (wouldBeValue.length > maxCharCount) {
-                    console.log("[CMEditor] Paste would exceed maxCharCount");
-                    // Calculate how much of the pasted text we can actually use
-                    const availableSpace = maxCharCount - (beforeSelection.length + afterSelection.length);
-                    const truncatedPaste = pastedText.slice(0, Math.max(0, availableSpace));
-                    const truncatedValue = beforeSelection + truncatedPaste + afterSelection;
-
-                    // Call the callback if provided
-                    if (onCharLimitExceed) {
-                      console.log("[CMEditor] Calling onCharLimitExceed with truncated value");
-                      onCharLimitExceed(wouldBeValue, truncatedValue);
-                    }
-
-                    // Insert the truncated paste with safe selection points
-                    viewRef.current.dispatch({
-                      changes: {
-                        from: safeFrom,
-                        to: safeTo,
-                        insert: truncatedPaste,
-                      },
-                      selection: { anchor: safeFrom + truncatedPaste.length },
-                    });
-                    console.log("[CMEditor] Inserted truncated paste:", truncatedPaste);
-                  } else {
-                    console.log("[CMEditor] Inserting full pasted text");
-                    // If within limits, just insert the pasted text with safe selection points
-                    viewRef.current.dispatch({
-                      changes: {
-                        from: safeFrom,
-                        to: safeTo,
-                        insert: pastedText,
-                      },
-                      selection: { anchor: safeFrom + pastedText.length },
-                    });
-                  }
-                } else {
-                  console.warn("[CMEditor] No clipboard data available");
-                }
-                return true; // Prevent default paste behavior
-              }
-              console.log("[CMEditor] No maxCharCount, allowing default paste");
-              return false;
-            },
-            keydown: (event) => {
-              if (onKeyDown) {
-                onKeyDown(event);
-              }
-              return false;
-            },
-          })
-        ),
-
         // Custom autocompletion in a compartment for easy reconfiguration
         autocompleteCompartment.of(menuAutocompletion(enhancedSuggestions)),
         categoryField,
@@ -452,51 +457,11 @@ export const CMEditor = memo(
         // "Edit with AI" on selected text (only when the host passes onAIEdit)
         aiEditCompartment.of(onAIEdit ? aiEditFacet.of((request, signal) => aiEditRef.current!(request, signal)) : []),
         aiEditExtension,
-        focusLeaveWatcher((view) => onBlurRef.current?.({ target: { value: view.state.doc.toString() } })),
+        focusLeaveWatcher((view) => onBlurRef.current?.({ target: { value: view.state.doc.toString() } }), true),
         sendToChatCompartment.of(sendToChatExtension(!!onSendToChat, sendToChatLabel)),
 
-        // Update parent on changes - in a compartment so it can be reconfigured when onChange changes
-        changeListenerCompartment.of(
-          EditorView.updateListener.of((update) => {
-            if (update.docChanged) {
-              const newValue = update.state?.doc?.toString() || "";
-
-              // Check if we're at or exceeding the character limit
-              if (maxCharCount !== undefined && newValue.length > maxCharCount) {
-                const truncatedValue = newValue.slice(0, maxCharCount);
-
-                // Call the callback if provided
-                if (onCharLimitExceed) {
-                  onCharLimitExceed(newValue, truncatedValue);
-                }
-
-                // Prevent the change by reverting to the truncated value
-                update.view.dispatch({
-                  changes: {
-                    from: 0,
-                    to: update.state.doc.length,
-                    insert: truncatedValue,
-                  },
-                });
-                onChange(truncatedValue);
-                return;
-              }
-
-              if (newValue !== value) {
-                onChange(newValue);
-
-                // Check if we should show suggestions after any document change
-                if (update.transactions.some((tr) => tr.isUserEvent("input.type") || tr.isUserEvent("delete"))) {
-                  setTimeout(() => {
-                    if (viewRef.current) {
-                      checkForVariableStart(viewRef.current);
-                    }
-                  }, 10);
-                }
-              }
-            }
-          })
-        ),
+        // Calls onChange; set by the effect below once the editor is ready
+        changeListenerCompartment.of([]),
 
         // Custom keymap for autocompletion and checking for {{ after deleting
         keymap.of([
@@ -531,141 +496,10 @@ export const CMEditor = memo(
           },
         ]),
 
-        // Also add a keymap to prevent input when at character limit
-        keymap.of([
-          {
-            key: "Enter",
-            run: (view) => {
-              if (maxCharCount !== undefined && view.state.doc.length >= maxCharCount) {
-                return true; // Prevent input when at character limit
-              }
-              // ... rest of Enter key handling
-              return false;
-            },
-          },
-          {
-            any: (view, event) => {
-              if (maxCharCount !== undefined && view.state.doc.length >= maxCharCount && event.key.length === 1 && !event.ctrlKey && !event.metaKey) {
-                return true; // Prevent regular character input when at limit
-              }
-              return false;
-            },
-          },
-        ]),
-
-        // Add strict input handling for paste and other inputs
-        EditorView.inputHandler.of((view, from, to, text) => {
-          console.log("[CMEditor] Input handler called with text:", text);
-          if (maxCharCount === undefined) {
-            console.log("[CMEditor] No maxCharCount in strict input handler");
-            return false;
-          }
-
-          const currentContent = view.state.doc.toString();
-          const beforeSelection = currentContent.slice(0, from);
-          const afterSelection = currentContent.slice(to);
-          const wouldBeContent = beforeSelection + text + afterSelection;
-          console.log("[CMEditor] Would be content length:", wouldBeContent.length, "maxCharCount:", maxCharCount);
-
-          if (wouldBeContent.length > maxCharCount) {
-            console.log("[CMEditor] Content would exceed maxCharCount");
-            // Calculate how much we can actually insert
-            const availableSpace = maxCharCount - (beforeSelection.length + afterSelection.length);
-            if (availableSpace <= 0) {
-              console.log("[CMEditor] No space available for input");
-              if (onCharLimitExceed) {
-                onCharLimitExceed(wouldBeContent, currentContent);
-              }
-              return true; // Prevent any input
-            }
-
-            const truncatedText = text.slice(0, availableSpace);
-            console.log("[CMEditor] Using truncated text:", truncatedText);
-            if (onCharLimitExceed) {
-              onCharLimitExceed(wouldBeContent, beforeSelection + truncatedText + afterSelection);
-            }
-
-            // Manually insert the truncated text and position cursor at end of insertion
-            view.dispatch({
-              changes: { from, to, insert: truncatedText },
-              selection: { anchor: from + truncatedText.length },
-            });
-            console.log("[CMEditor] Dispatched truncated text changes");
-            return true;
-          }
-          console.log("[CMEditor] Content within limits, allowing default handling");
-          return false;
-        }),
-
-        // Prevent paste event from bypassing our input handler
-        EditorView.domEventHandlers({
-          paste: (event) => {
-            console.log("[CMEditor] Paste event triggered in input handler");
-            if (maxCharCount !== undefined) {
-              console.log("[CMEditor] Handling paste in input handler with maxCharCount:", maxCharCount);
-              event.preventDefault();
-              const clipboardData = event.clipboardData;
-              if (clipboardData && viewRef.current) {
-                const text = clipboardData.getData("text");
-                console.log("[CMEditor] Got text from clipboard:", text);
-                const selection = viewRef.current.state.selection.main;
-                console.log("[CMEditor] Current selection:", { from: selection.from, to: selection.to });
-
-                // Let our input handler deal with the actual insertion
-                viewRef.current.dispatch({
-                  changes: {
-                    from: selection.from,
-                    to: selection.to,
-                    insert: text,
-                  },
-                  selection: { anchor: selection.from + text.length },
-                });
-                console.log("[CMEditor] Dispatched paste changes");
-              } else {
-                console.warn("[CMEditor] No clipboard data or view reference available");
-              }
-              return true;
-            }
-            console.log("[CMEditor] No maxCharCount in input handler, allowing default paste");
-            return false;
-          },
-          // keydown is handled only in eventHandlersCompartment, which is reconfigured when the props change,
-          // and onBlur by focusLeaveWatcher. Handlers here are created once at mount, so a copy here would call
-          // the first render's onBlur/onKeyDown on every event, on top of the current ones.
-        }),
-
-        // Add a state field to enforce the character limit
-        StateField.define({
-          create: () => null,
-          update: (value, tr) => {
-            if (maxCharCount === undefined) return null;
-
-            if (tr.docChanged) {
-              const newContent = tr.newDoc.toString();
-              if (newContent.length > maxCharCount) {
-                // If somehow the content exceeds the limit, truncate it
-                setTimeout(() => {
-                  if (viewRef.current) {
-                    const truncated = newContent.slice(0, maxCharCount);
-                    if (onCharLimitExceed) {
-                      onCharLimitExceed(newContent, truncated);
-                    }
-                    const lastValidCursor = Math.min(tr.selection?.main.head || 0, maxCharCount);
-                    viewRef.current.dispatch({
-                      changes: {
-                        from: 0,
-                        to: tr.newDoc.length,
-                        insert: truncated,
-                      },
-                      selection: { anchor: lastValidCursor },
-                    });
-                  }
-                }, 0);
-              }
-            }
-            return null;
-          },
-        }),
+        // Character limit and single line, for typing, paste, drop, the {{ menu and AI edits alike
+        EditorState.transactionFilter.of((tr) =>
+          limitTransaction(tr, maxCharCountRef.current, multiLineRef.current === false, (attempted, kept) => onCharLimitExceedRef.current?.(attempted, kept))
+        ),
       ];
 
       const state = EditorState.create({
@@ -730,23 +564,16 @@ export const CMEditor = memo(
       });
     }, [onChange, value, isInitialized]);
 
-    // Update event handlers when they change
+    // Placeholder and line wrapping follow their props
     useEffect(() => {
       if (!viewRef.current || !isInitialized) return;
-
-      const newEventHandlers = EditorView.domEventHandlers({
-        keydown: (event) => {
-          if (onKeyDown) {
-            onKeyDown(event);
-          }
-          return false;
-        },
-      });
-
       viewRef.current.dispatch({
-        effects: eventHandlersCompartment.reconfigure(newEventHandlers),
+        effects: [
+          placeholderCompartment.reconfigure(placeholder ? placeholderExtension(placeholder) : []),
+          lineWrapCompartment.reconfigure(multiLine !== false ? EditorView.lineWrapping : []),
+        ],
       });
-    }, [onBlur, onKeyDown, isInitialized]);
+    }, [placeholder, multiLine, isInitialized]);
 
     // Update suggestions using compartment when they change
     useEffect(() => {
@@ -801,11 +628,19 @@ export const CMEditor = memo(
           endNew--;
         }
 
-        viewRef.current.dispatch({
+        const view = viewRef.current;
+        // A whole new text (a record loaded, the first value) isn't an edit to undo; a change to part of it
+        // (an AI suggestion applied to one sentence) is, so Ctrl+Z can take it back
+        const wholeNew = currentValue === "" || (start === 0 && endOld === currentValue.length);
+        const focused = view.hasFocus;
+        view.dispatch({
           changes: { from: start, to: endOld, insert: next.slice(start, endNew) },
-          selection: { anchor: endNew },
-          scrollIntoView: true,
+          // Only move the cursor (and scroll the page to it) when the user is in this editor
+          ...(focused ? { selection: { anchor: endNew }, scrollIntoView: true } : {}),
+          annotations: [externalValue.of(true), ...(wholeNew ? [Transaction.addToHistory.of(false)] : [])],
         });
+        // Not focused: bring the change into view inside the editor's own scroll box, without moving the page
+        if (!focused && !wholeNew) scrollIntoEditorView(view, start, editorRef.current);
 
         // If autocompletion was active, restore it after the update
         if (autocompleteActive) {
@@ -877,7 +712,7 @@ export const CMEditor = memo(
       }
     }, [multiLine, isInitialized]);
 
-    return <EditorContainer className={`${className || ""} ${multiLine === false ? "single-line" : ""} ${wordBreak ? "word-break" : ""}`} ref={editorRef} onClick={handleContainerClick} />;
+    return <EditorContainer className={`${className || ""} ${multiLine === false ? "single-line" : ""} ${wordBreak ? "word-break" : ""}`} ref={editorRef} onMouseDown={handleContainerMouseDown} onClick={handleContainerClick} />;
   }),
   (prevProps, nextProps) => {
     // Custom comparison function to determine if re-render is needed
@@ -892,6 +727,7 @@ export const CMEditor = memo(
       prevProps.wordBreak === nextProps.wordBreak &&
       JSON.stringify(prevProps.suggestions) === JSON.stringify(nextProps.suggestions) &&
       prevProps.maxCharCount === nextProps.maxCharCount &&
+      prevProps.onCharLimitExceed === nextProps.onCharLimitExceed &&
       prevProps.validate === nextProps.validate &&
       prevProps.onAIEdit === nextProps.onAIEdit &&
       prevProps.onSendToChat === nextProps.onSendToChat &&
@@ -1531,6 +1367,11 @@ const EditorContainer = styled.div`
     flex-direction: column;
   }
   /* Flipped above the text when there's more room there: keep the gap on that side */
+  /* Focusable so a click on its text keeps the focus in the editor; no ring for that */
+  .cm-ai-panel:focus {
+    outline: none;
+  }
+
   .cm-ai-panel.cm-tooltip-above {
     margin-top: -6px;
   }

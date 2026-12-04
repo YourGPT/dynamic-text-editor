@@ -266,10 +266,10 @@ function objectResult(target: PickerTarget, typed: string | null, roots: string[
 /** Block names still open at pos, innermost last ({{#if …}} without its {{/if}} yet) */
 function openBlocksBefore(text: string): string[] {
   const stack: string[] = [];
-  const re = /\{\{\{?~?\s*([#/])\s*([A-Za-z_][\w-]*)/g;
+  const re = /\{\{\{?~?\s*([#/^])\s*([A-Za-z_][\w-]*)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    if (m[1] === "#") stack.push(m[2]);
+    if (m[1] !== "/") stack.push(m[2]); // {{#x}} or inverse {{^x}}
     else {
       const at = stack.lastIndexOf(m[2]);
       if (at >= 0) stack.splice(at);

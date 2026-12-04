@@ -115,7 +115,8 @@ function findTemplateAt(text: string, pos: number): { from: number; to: number }
   let best: { from: number; to: number } | null = null;
   for (const tag of tags) {
     const content = tag.content.trim().replace(/^~/, "").trim();
-    if (content.startsWith("#")) {
+    // {{#x}} and inverse {{^x}} open a block (a bare {{^}} is an else)
+    if (/^[#^]\s*[A-Za-z_]/.test(content)) {
       stack.push({ name: tagHelperName(content), from: tag.from });
     } else if (content.startsWith("/")) {
       const name = tagHelperName(content);
@@ -494,7 +495,8 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
 
   let controller: AbortController | null = null;
   let result = ""; // the current suggestion (edit modes)
-  let lastRun: { mode: AIEditMode; instruction: string } | null = null;
+  // The last request, so Try again repeats it exactly (a follow-up changes the suggestion it was asked about)
+  let lastRun: { mode: AIEditMode; instruction: string; previousResult?: string } | null = null;
   let items: MenuItem[] = [];
   let active = 0;
 
@@ -502,7 +504,22 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
   setUIScale(dom, view);
   // No wider than a narrow editor (like a side panel), but never cramped
   dom.style.maxWidth = `min(calc(100vw - 32px), ${Math.max(Math.round(view.dom.getBoundingClientRect().width), 320)}px)`;
-  dom.addEventListener("mousedown", (e) => e.stopPropagation());
+  // Focusable itself, so a click on its text (to read or select the suggestion) keeps the focus inside the
+  // editor instead of moving it to the page: that would fire the host's onBlur and stop the keys below
+  dom.tabIndex = -1;
+  dom.addEventListener("mousedown", (e) => {
+    e.stopPropagation();
+    // Buttons keep the focus in the text field, as the toolbar does (Safari doesn't focus buttons on click)
+    if ((e.target as HTMLElement).closest("button")) e.preventDefault();
+  });
+  // A plain click on the panel (not a text selection) puts the cursor back in the text field
+  dom.addEventListener("mouseup", (e) => {
+    const target = e.target as HTMLElement;
+    if (target === input || target.closest("button")) return;
+    setTimeout(() => {
+      if (!window.getSelection()?.toString() && dom.isConnected) input.focus();
+    });
+  });
 
   // Suggestion / explanation card (empty until there is one)
   const resultBox = el("div", "cm-ai-result");
@@ -596,7 +613,7 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
 
   function closePanel(refocus = true) {
     controller?.abort();
-    // Removing a focused field sends no blur, so the host's onBlur would never hear that focus left
+    // Leave the focus on the page on purpose (some browsers send no blur when a focused field is removed)
     if (!refocus && dom.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
     view.dispatch({ effects: closePanelEffect.of(null) });
     if (refocus) view.focus();
@@ -614,9 +631,12 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
 
   function insertBelow() {
     const text = `\n${result.trim()}`;
+    // After the line the selection ends on (a selection ending with a line break already ends that line)
+    const endsWithBreak = range.to > range.from && view.state.sliceDoc(range.to - 1, range.to) === "\n";
+    const at = endsWithBreak ? range.to - 1 : view.state.doc.lineAt(range.to).to;
     view.dispatch({
-      changes: { from: range.to, insert: text },
-      selection: EditorSelection.range(range.to + 1, range.to + text.length),
+      changes: { from: at, insert: text },
+      selection: EditorSelection.range(at + 1, at + text.length),
       effects: closePanelEffect.of(null),
       userEvent: "input.ai",
     });
@@ -624,7 +644,7 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
   }
 
   function retry() {
-    if (lastRun) run(lastRun.mode, lastRun.instruction, true);
+    if (lastRun) run(lastRun.mode, lastRun.instruction, lastRun.previousResult);
   }
 
   // "Continue in Copilot": the selection, the instruction and the suggestion so far go to the host app's chat
@@ -696,7 +716,8 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     ]);
   }
 
-  async function run(mode: AIEditMode, instruction: string, isRetry = false) {
+  // A follow-up instruction changes the current suggestion instead of starting over
+  async function run(mode: AIEditMode, instruction: string, previousResult = mode === "edit" && result ? result : undefined) {
     const handler = view.state.facet(aiEditFacet);
     if (!handler) return;
     if (mode === "edit" && !instruction.trim()) {
@@ -706,15 +727,14 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
-    lastRun = { mode, instruction };
+    lastRun = { mode, instruction, previousResult };
     const config = view.state.facet(templateConfigFacet);
     const request: AIEditRequest = {
       mode,
       instruction: instruction.trim(),
       selectedText,
       fullText: view.state.doc.toString(),
-      // A follow-up instruction changes the current suggestion instead of starting over
-      previousResult: mode === "edit" && result && !isRetry ? result : undefined,
+      previousResult,
       problems: mode === "fix" ? selectionProblems : [],
       variables: config.knownVariables,
     };
@@ -758,7 +778,9 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     if (!busy) run("edit", input.value);
   });
   input.addEventListener("input", autoSize);
-  input.addEventListener("keydown", (e) => {
+  dom.addEventListener("keydown", (e) => {
+    // A focused button (reached with Tab) handles its own Enter and Space
+    if (e.target !== input && e.target !== dom) return;
     // Escape is handled by onEscape; nothing else runs while the AI is writing
     if (busy) {
       if (e.key === "Enter") e.preventDefault();
@@ -821,5 +843,14 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
 /** Space between the selected text and the panel (the panel's CSS margin) */
 const PANEL_GAP = 6;
 
+// The panel closes by itself when the text under it changes (e.g. the host sets a new value). If the focus
+// was in the panel, it falls to the page with the panel: keep it in the editor, where the user was working
+const keepFocusWhenPanelDrops = EditorView.updateListener.of((update) => {
+  if (!update.docChanged || !update.startState.field(panelField, false) || update.state.field(panelField, false)) return;
+  if (update.transactions.some((tr) => tr.effects.some((e) => e.is(closePanelEffect)))) return; // closed on purpose
+  const active = document.activeElement;
+  if (!active || active === document.body) update.view.focus();
+});
+
 /** Everything the "Ask AI" feature needs; add aiEditFacet.of(handler) to turn it on */
-export const aiEditExtension = [panelField, selectingField, clickOnTextField, clickTargetField, trackMouseSelection, toolbarField, coverWatcher];
+export const aiEditExtension = [keepFocusWhenPanelDrops, panelField, selectingField, clickOnTextField, clickTargetField, trackMouseSelection, toolbarField, coverWatcher];

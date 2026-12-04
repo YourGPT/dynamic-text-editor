@@ -21,6 +21,18 @@ export function scanTags(text: string): TemplateTag[] {
   const tags: TemplateTag[] = [];
   let i = text.indexOf("{{");
   while (i !== -1) {
+    // {{!-- … --}} comments may hold other tags (a commented-out {{x}}): they run to the first --}}
+    const longComment = text.slice(i).match(/^\{\{~?!--/);
+    if (longComment) {
+      const end = text.slice(i + longComment[0].length).search(/--~?\}\}/);
+      if (end !== -1) {
+        const close = i + longComment[0].length + end;
+        const closeLen = text.startsWith("--~", close) ? 5 : 4;
+        tags.push({ from: i, to: close + closeLen, contentFrom: i + 2, contentTo: close + closeLen - 2, triple: false, closed: true, content: text.slice(i + 2, close + closeLen - 2) });
+        i = text.indexOf("{{", close + closeLen);
+        continue;
+      }
+    }
     const triple = text[i + 2] === "{";
     const openLen = triple ? 3 : 2;
     const closeStr = triple ? "}}}" : "}}";
@@ -43,9 +55,9 @@ export function scanTags(text: string): TemplateTag[] {
   return tags;
 }
 
-/** First word of a tag, without a leading # or / (e.g. "#eq a b" -> "eq"). */
+/** First word of a tag, without a leading #, / or ^ (e.g. "#eq a b" -> "eq"; Handlebars allows "# eq a b" too). */
 export function tagHelperName(content: string): string {
-  return content.trim().replace(/^[#/^]/, "").split(/[\s(]/)[0] || "";
+  return content.trim().replace(/^[#/^]\s*/, "").split(/[\s(]/)[0] || "";
 }
 
 export interface TagArgument {
@@ -201,6 +213,21 @@ export function tagCalls(tag: TemplateTag): TemplateTag[] {
   }
   for (const open of stack) calls.push(sub(open, code.length, false));
   return calls;
+}
+
+/**
+ * A call with the ( … ) calls nested directly inside it filled with "_", so reading its arguments finds only
+ * its own: in {{#eq (day timezone='…') 'Sunday'}} the eq call doesn't see day's timezone=. Same positions.
+ */
+export function ownArguments(call: TemplateTag, calls: TemplateTag[]): TemplateTag {
+  const inside = (o: TemplateTag, c: TemplateTag) => o.from <= c.from && o.to >= c.to && (o.from < c.from || o.to > c.to);
+  const nested = calls.filter((c) => c !== call && c.from >= call.contentFrom && c.to <= call.contentTo);
+  const chars = call.content.split("");
+  for (const c of nested) {
+    if (nested.some((o) => o !== c && inside(o, c))) continue; // inside another nested call: hidden with it
+    for (let i = c.from + 1; i < c.to - (c.closed ? 1 : 0); i++) chars[i - call.contentFrom] = "_";
+  }
+  return { ...call, content: chars.join("") };
 }
 
 /** The smallest call (tag or ( … ) inside it) whose content holds pos */
