@@ -1,13 +1,13 @@
 // The {{ dropdown: search, category chips, grouped results, the variable picker (click a
 // variable like CONTACT.country inside any tag) and the timezone / date-format pickers that
-// open inside {{date … timezone='…' format='…'}}.
+// open inside the timezone='…' / format='…' values of date helpers.
 
 import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import { EditorView, ViewPlugin, ViewUpdate } from "@codemirror/view";
 import { acceptCompletion, closeCompletion, Completion, CompletionContext, CompletionResult, completionStatus, moveCompletionSelection, startCompletion } from "@codemirror/autocomplete";
 import { findPickerTarget, findSubexpressionAt, hasKnownRoot, PickerTarget, scanTags, tagVariables } from "./templateTags";
 import { editDistance, templateConfigFacet } from "./validator";
-import { DATE_FORMAT_PRESETS, formatMomentPreview, getTimezones, isKnownTimezone, OBJECT_GROUPS, SUBEXPRESSION_HELPERS, timezoneDetail, timezoneSearchText } from "./pickers";
+import { DATE_FORMAT_PRESETS, formatMomentPreview, getTimezones, isKnownTimezone, ObjectGroup, timezoneDetail, timezoneSearchText } from "./pickers";
 
 export interface EditorSuggestion {
   value: string;
@@ -94,7 +94,7 @@ export function findTagContext(state: EditorState, pos: number): TagContext | nu
 /** True when the dropdown should open at this position */
 export function shouldOpenMenu(state: EditorState, pos: number): boolean {
   const line = state.doc.lineAt(pos);
-  return !!findPickerTarget(line.text, line.from, pos) || !!findTagContext(state, pos);
+  return !!findPickerTarget(line.text, line.from, pos, state.facet(templateConfigFacet)) || !!findTagContext(state, pos);
 }
 
 /** A suggestion that is a variable path like CONTACT.email (not a helper) */
@@ -240,10 +240,10 @@ function formatResult(target: PickerTarget, typed: string | null): { result: Com
   return { result: { from: target.valueFrom, to: target.valueTo, options, filter: false }, query };
 }
 
-/** Variable groups for {{{jsonStringify …}}}: those this editor knows (all when it lists none), current first */
-function objectResult(target: PickerTarget, typed: string | null, roots: string[]): { result: CompletionResult; query: string } | null {
+/** Variable groups for an object helper: those this editor knows (all when it lists none), current first */
+function objectResult(target: PickerTarget, typed: string | null, roots: string[], allGroups: ObjectGroup[]): { result: CompletionResult; query: string } | null {
   const known = (name: string) => !roots.length || roots.includes(name) || roots.includes(name.replace(/_DATA$/, ""));
-  const groups = OBJECT_GROUPS.filter((g) => known(g.name));
+  const groups = allGroups.filter((g) => known(g.name));
   const current = groups.find((g) => g.name === target.value);
   // Clicked on a valid group: show them all. Otherwise search by what's there now.
   const query = typed ?? (current ? "" : target.value);
@@ -323,11 +323,16 @@ export function createCompletionSource(suggestions: EditorSuggestion[]) {
     const line = state.doc.lineAt(pos);
     const remember = (st: MenuState) => context.view && menuStates.set(context.view, st);
     const typed = state.field(menuSearchField, false) ?? null;
+    const config = state.facet(templateConfigFacet);
 
-    const picker = findPickerTarget(line.text, line.from, pos);
+    const picker = findPickerTarget(line.text, line.from, pos, config);
     if (picker) {
       const res =
-        picker.kind === "timezone" ? timezoneResult(picker, typed) : picker.kind === "format" ? formatResult(picker, typed) : objectResult(picker, typed, roots);
+        picker.kind === "timezone"
+          ? timezoneResult(picker, typed)
+          : picker.kind === "format"
+            ? formatResult(picker, typed)
+            : objectResult(picker, typed, roots, config.objectGroups);
       if (res) remember({ mode: picker.kind, query: res.query, count: res.result.options.length, categories: [], active: null });
       return res ? res.result : null;
     }
@@ -370,7 +375,7 @@ export function createCompletionSource(suggestions: EditorSuggestion[]) {
     }
 
     // At the start of a ( … ) inside a tag: offer the helpers that give a value there
-    const sub = hasHelpers ? findSubexpressionAt(line.text, line.from, pos) : null;
+    const sub = hasHelpers && config.subexpressionHelpers.length ? findSubexpressionAt(line.text, line.from, pos) : null;
     const typedName = sub ? state.sliceDoc(sub.contentFrom, pos).match(/^(\s*)([A-Za-z_]\w*)?$/) : null;
     if (sub && typedName) {
       const nameFrom = sub.contentFrom + typedName[1].length;
@@ -390,7 +395,7 @@ export function createCompletionSource(suggestions: EditorSuggestion[]) {
       // A few letters are the start of a name (g -> gt); longer searches also look in the descriptions
       const name = query.trim().toLowerCase();
       const list = sortByRank(
-        SUBEXPRESSION_HELPERS.filter((h) =>
+        config.subexpressionHelpers.filter((h) =>
           name.length < 3 ? h.name.toLowerCase().startsWith(name) : tokens.every((t) => `${h.name} ${h.description}`.toLowerCase().includes(t))
         ),
         (h) => (h.name.toLowerCase().startsWith(name) ? 0 : 1)
@@ -701,8 +706,8 @@ export const openPickerOnClick = EditorView.updateListener.of((update) => {
   const { head, empty } = update.state.selection.main;
   if (!empty) return; // selecting text, not clicking
   const line = update.state.doc.lineAt(head);
-  const roots = update.state.facet(templateConfigFacet).variableRoots;
-  if (findPickerTarget(line.text, line.from, head) || findVariableTarget(update.state, head, roots)) {
+  const config = update.state.facet(templateConfigFacet);
+  if (findPickerTarget(line.text, line.from, head, config) || findVariableTarget(update.state, head, config.variableRoots)) {
     setTimeout(() => startCompletion(update.view), 0);
   }
 });

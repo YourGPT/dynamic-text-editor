@@ -157,8 +157,22 @@ export function hasKnownRoot(value: string, roots: string[]): boolean {
   return roots.some((r) => r.toLowerCase() === root);
 }
 
-/** Helpers whose timezone/format values get a picker */
-export const DATE_HELPERS = ["date", "day"];
+/** Which helpers get the pickers (the part of the editor's template rules that findPickerTarget needs) */
+export interface PickerRules {
+  /** Helpers whose timezone='…' / format='…' values get the time zone and date format pickers */
+  dateHelpers: string[];
+  /** Helpers whose value is a whole variable group, picked from a list */
+  objectHelpers: string[];
+  /** The name='value' options each helper reads, when known */
+  namedOptionHelpers: Record<string, string[]>;
+}
+
+/** True when a date helper reads format='…' (assumed when its options aren't listed) */
+export function takesFormat(rules: PickerRules, helper: string): boolean {
+  const options = rules.namedOptionHelpers[helper];
+  return !options || options.includes("format");
+}
+
 /**
  * The calls in a tag: the tag itself, then each ( … ) subexpression inside it as its own tag-like call
  * (positions are absolute, content is the text between the brackets). An unclosed ( runs to the end.
@@ -204,10 +218,7 @@ export function findSubexpressionAt(lineText: string, lineFrom: number, pos: num
   return null;
 }
 
-/** Helpers whose value is a whole variable group (CONTACT, SESSION…), picked from a list */
-export const OBJECT_HELPERS = ["jsonStringify"];
-
-/** The value after an object helper, like CONTACT in {{{jsonStringify CONTACT}}}, when the cursor is on it */
+/** The value after an object helper, like CONTACT in {{{json CONTACT}}}, when the cursor is on it */
 export function objectArgument(tag: TemplateTag): { valueFrom: number; valueTo: number; value: string } | null {
   const head = tag.content.match(/^\s*~?\s*[A-Za-z_]\w*(\s+)/); // the helper name and the space after it
   if (!head) return null;
@@ -232,10 +243,10 @@ export interface PickerTarget {
 }
 
 /**
- * If the cursor is inside the timezone='…' or format='…' value of a {{date}} / {{day}} tag,
- * return that value's position. Only looks at the cursor's line, since tags don't span lines.
+ * If the cursor is inside the timezone='…' or format='…' value of a date helper, or the group after an
+ * object helper, return that value's position. Only looks at the cursor's line, since tags don't span lines.
  */
-export function findPickerTarget(lineText: string, lineFrom: number, pos: number): PickerTarget | null {
+export function findPickerTarget(lineText: string, lineFrom: number, pos: number, rules: PickerRules): PickerTarget | null {
   const tags = scanTags(lineText);
   for (const t of tags) {
     const whole = { ...t, from: t.from + lineFrom, to: t.to + lineFrom, contentFrom: t.contentFrom + lineFrom, contentTo: t.contentTo + lineFrom };
@@ -243,13 +254,13 @@ export function findPickerTarget(lineText: string, lineFrom: number, pos: number
     // The innermost call around the cursor: the tag itself, or a ( … ) inside it like (day timezone='…')
     const tag = innermostCall(whole, pos);
     const helper = tagHelperName(tag.content);
-    if (OBJECT_HELPERS.includes(helper)) return objectArgumentTarget(tag, helper, pos);
-    if (!DATE_HELPERS.includes(helper)) return null;
+    if (rules.objectHelpers.includes(helper)) return objectArgumentTarget(tag, helper, pos);
+    if (!rules.dateHelpers.includes(helper)) return null;
     const args = tagArguments(tag);
     const tz = args.find((a) => a.name === "timezone")?.value;
     for (const a of args) {
-      // day always prints the weekday, so only date gets the format picker
-      const pickable = a.name === "timezone" || (a.name === "format" && helper === "date");
+      // A helper without a format option (one that always prints the weekday, say) gets no format picker
+      const pickable = a.name === "timezone" || (a.name === "format" && takesFormat(rules, helper));
       if (pickable && pos >= a.valueFrom && pos <= a.valueTo) {
         return { kind: a.name as PickerTarget["kind"], helper, valueFrom: a.valueFrom, valueTo: a.valueTo, value: a.value, timezone: tz };
       }

@@ -1,6 +1,5 @@
-// Data and helpers for the pickers shown inside tags: time zone and date format in {{date …}} / {{day …}},
-// and the variable group in {{{jsonStringify …}}}.
-// The backend formats dates with moment-timezone, so formats use moment tokens.
+// Data and helpers for the pickers shown inside tags: the time zone and date format of date helpers,
+// and the variable group of object helpers. Formats use moment.js tokens.
 
 const FALLBACK_TIMEZONES = [
   "UTC",
@@ -47,7 +46,7 @@ export function getTimezones(): string[] {
     zones = [];
   }
   if (zones.length === 0) zones = FALLBACK_TIMEZONES;
-  // The backend (moment-timezone) knows both the old and new names for India; the browser lists only one
+  // moment-timezone knows both the old and new names for India; the browser lists only one
   const extra = ["UTC", "Asia/Kolkata", "Asia/Calcutta"].filter((z) => !zones.includes(z));
   timezoneCache = [...extra, ...zones];
   return timezoneCache;
@@ -77,12 +76,12 @@ export function timezoneSearchText(zone: string): string {
   return `${zone.toLowerCase().replace(/[/_]/g, " ")} ${(TIMEZONE_ALIASES[zone] || []).join(" ")}`;
 }
 
-// Zone names without a "/" that moment-timezone (backend) also knows
+// Zone names without a "/" that moment-timezone also knows
 const SHORT_ZONE_NAMES = ["UTC", "GMT", "EST", "MST", "HST", "EST5EDT", "CST6CDT", "MST7MDT", "PST8PDT"];
 
 /**
- * A zone the backend can use: one from the list, or another real IANA name such as US/Eastern.
- * Browsers also accept loose names like "ist", which the backend doesn't, so those don't count.
+ * A zone moment-timezone can use: one from the list, or another real IANA name such as US/Eastern.
+ * Browsers also accept loose names like "ist", which moment-timezone doesn't, so those don't count.
  */
 export function isKnownTimezone(zone: string): boolean {
   if (getTimezones().includes(zone) || SHORT_ZONE_NAMES.includes(zone)) return true;
@@ -209,39 +208,9 @@ export interface ObjectGroup {
   description: string;
 }
 
-/** Variable groups that hold a whole object, for {{{jsonStringify …}}} (CONFIG is left out: it can hold keys) */
-export const OBJECT_GROUPS: ObjectGroup[] = [
-  { name: "CONTACT", description: "The contact: name, email, phone, company, country, city, tags and custom fields" },
-  { name: "CONTACT_DATA", description: "Only the contact's custom fields" },
-  { name: "VISITOR", description: "The website visitor: name, country, region, language, browser, OS" },
-  { name: "VISITOR_DATA", description: "Only the visitor's custom data" },
-  { name: "SESSION", description: "This conversation: status, platform, device, country, language and its custom data" },
-  { name: "SESSION_DATA", description: "Only this conversation's custom data" },
-  { name: "FLOW", description: "Values saved by the flow in this conversation" },
-];
-
 export interface SubexpressionHelper {
   name: string;
-  /** What to insert inside an empty ( ) */
+  /** What to insert inside an empty ( ), e.g. "eq user.country 'India'" */
   snippet: string;
   description: string;
 }
-
-/**
- * Helpers that give a value inside a ( … ) subexpression, like {{#if (eq …)}} or {{#eq (day …) 'Sunday'}}.
- * "and" is left out: on the server it is always true.
- */
-export const SUBEXPRESSION_HELPERS: SubexpressionHelper[] = [
-  { name: "eq", snippet: "eq CONTACT.country 'India'", description: "True when the two values are exactly equal" },
-  { name: "gt", snippet: "gt CONTACT_DATA.score 50", description: "True when the first number is greater" },
-  { name: "lt", snippet: "lt CONTACT_DATA.age 18", description: "True when the first number is smaller" },
-  { name: "includes", snippet: "includes CONTACT.tags 'vip'", description: "True when a list or text contains the value" },
-  { name: "or", snippet: "or CONTACT.email CONTACT.phone", description: "True when either value is set or true" },
-  { name: "not", snippet: "not CONTACT.email", description: "True when the value is empty or false" },
-  { name: "day", snippet: "day timezone='Asia/Kolkata'", description: "Today's weekday, e.g. to compare with 'Sunday'" },
-  { name: "date", snippet: "date format='HH' timezone='Asia/Kolkata'", description: "The current date or time in a format, e.g. the hour" },
-  { name: "lowercase", snippet: "lowercase CONTACT.country", description: "The value in small letters, e.g. to compare without caring about case" },
-  { name: "uppercase", snippet: "uppercase CONTACT.country", description: "The value in capital letters" },
-  { name: "trim", snippet: "trim CONTACT.name", description: "The value without spaces at the start and end" },
-  { name: "concat", snippet: "concat CONTACT.name ' ' CONTACT.company", description: "The values joined together" },
-];

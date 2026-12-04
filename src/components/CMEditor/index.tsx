@@ -4,7 +4,7 @@ import { EditorState, StateField, Transaction, Compartment } from "@codemirror/s
 import { EditorView, Decoration, DecorationSet, keymap, ViewPlugin, WidgetType } from "@codemirror/view";
 import { autocompletion, startCompletion, completionKeymap, completionStatus, closeCompletion } from "@codemirror/autocomplete";
 import { categoryField, createCompletionSource, EditorSuggestion, menuHeaderPlugin, menuSearchField, openPickerOnClick, renderMenuOption, shouldOpenMenu } from "./completion";
-import { buildTemplateConfig, templateConfigFacet, templateIssuesField } from "./validator";
+import { buildTemplateConfig, templateConfigFacet, templateIssuesField, TemplateRules } from "./validator";
 import { aiEditExtension, aiEditFacet, AIEditHandler, sendToChatFacet, SendToChatHandler } from "./aiEdit";
 import { syntaxHighlighting, HighlightStyle } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -83,9 +83,12 @@ interface CMEditorProps {
   onAIEdit?: AIEditHandler; // Turns on "Edit with AI" for selected text; returns the AI's rewrite
   onSendToChat?: SendToChatHandler; // Adds a button that hands the selected text to the host app's chat (needs onAIEdit)
   sendToChatLabel?: string; // Name of that chat on the buttons (default "Chat")
+  templateRules?: TemplateRules; // The helpers your template engine registers, for the checks and pickers (default: plain Handlebars)
 }
 
 export type { AIEditHandler, AIEditRequest, AIEditMode, SendToChatHandler, SendToChatRequest } from "./aiEdit";
+export type { TemplateRules } from "./validator";
+export type { ObjectGroup, SubexpressionHelper } from "./pickers";
 
 export interface CMEditorRef {
   view: EditorView | null;
@@ -103,7 +106,7 @@ const highlightStyle = HighlightStyle.define([
   },
 ]);
 
-// RegExp for finding tags: {{{...}}} (unescaped output, e.g. jsonStringify) or {{...}}
+// RegExp for finding tags: {{{...}}} (unescaped output) or {{...}}
 const variableRegex = /\{\{\{([^}]*)\}\}\}|\{\{([^}]*)\}\}/g;
 
 // Function to find all variables in text
@@ -186,7 +189,11 @@ function placeholderExtension(placeholder: string) {
 
 // Convert to memoized component with explicit props comparison and forward ref
 export const CMEditor = memo(
-  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true, onAIEdit, onSendToChat, sendToChatLabel = "Chat" }, ref) => {
+  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true, onAIEdit, onSendToChat, sendToChatLabel = "Chat", templateRules }, ref) => {
+    // Compared by content, so rules written inline don't rebuild the checks on every render
+    const templateRulesRef = useRef(templateRules);
+    templateRulesRef.current = templateRules;
+    const templateRulesKey = JSON.stringify(templateRules ?? {});
     const editorRef = useRef<HTMLDivElement>(null);
     // Latest onAIEdit, so the editor always calls the current one without rebuilding
     const aiEditRef = useRef(onAIEdit);
@@ -439,7 +446,7 @@ export const CMEditor = memo(
         openPickerOnClick,
 
         // Underlines for broken {{ }} tags, and clickable timezone / format values
-        templateConfigCompartment.of(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate))),
+        templateConfigCompartment.of(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate, templateRulesRef.current))),
         templateIssuesField,
 
         // "Edit with AI" on selected text (only when the host passes onAIEdit)
@@ -751,10 +758,10 @@ export const CMEditor = memo(
       viewRef.current.dispatch({
         effects: [
           autocompleteCompartment.reconfigure(newAutocomplete),
-          templateConfigCompartment.reconfigure(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate))),
+          templateConfigCompartment.reconfigure(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate, templateRulesRef.current))),
         ],
       });
-    }, [enhancedSuggestions, validate, isInitialized]); // Only when suggestions change
+    }, [enhancedSuggestions, validate, templateRulesKey, isInitialized]); // Only when suggestions or rules change
 
     // Turn "Edit with AI" on or off when onAIEdit is added or removed
     const hasAIEdit = !!onAIEdit;
@@ -888,7 +895,8 @@ export const CMEditor = memo(
       prevProps.validate === nextProps.validate &&
       prevProps.onAIEdit === nextProps.onAIEdit &&
       prevProps.onSendToChat === nextProps.onSendToChat &&
-      prevProps.sendToChatLabel === nextProps.sendToChatLabel
+      prevProps.sendToChatLabel === nextProps.sendToChatLabel &&
+      JSON.stringify(prevProps.templateRules ?? {}) === JSON.stringify(nextProps.templateRules ?? {})
     );
   }
 );

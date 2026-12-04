@@ -1,11 +1,11 @@
 // Checks the {{ }} tags while the user types and underlines the broken ones.
-// A single broken tag (for example a {{#if}} without {{/if}}) makes the backend skip
-// processing the whole text, so these are worth catching in the editor.
+// A single broken tag (for example a {{#if}} without {{/if}}) stops Handlebars from compiling
+// the whole text, so these are worth catching in the editor.
 
 import { EditorState, Facet, Prec, StateField } from "@codemirror/state";
 import { Decoration, DecorationSet, EditorView } from "@codemirror/view";
-import { blankStrings, DATE_HELPERS, hasKnownRoot, innermostCall, OBJECT_HELPERS, objectArgument, scanTags, tagArguments, tagCalls, tagHelperName, tagNamedArguments, tagPositionalArguments, tagVariables, TemplateTag } from "./templateTags";
-import { formatMomentPreview, isKnownTimezone } from "./pickers";
+import { blankStrings, hasKnownRoot, innermostCall, objectArgument, PickerRules, scanTags, takesFormat, tagArguments, tagCalls, tagHelperName, tagNamedArguments, tagPositionalArguments, tagVariables, TemplateTag } from "./templateTags";
+import { formatMomentPreview, isKnownTimezone, ObjectGroup, SubexpressionHelper } from "./pickers";
 
 export interface TemplateIssue {
   from: number;
@@ -14,7 +14,36 @@ export interface TemplateIssue {
   message: string;
 }
 
-export interface TemplateConfig {
+/**
+ * What the editor should know about the helpers your template engine registers. Everything is optional:
+ * without rules the editor only checks plain Handlebars (blocks, quotes, brackets, variable names).
+ */
+export interface TemplateRules {
+  /**
+   * Helpers your engine runs besides the Handlebars built-ins (if, unless, each, with, lookup, log).
+   * When given, any other helper name is underlined as unknown.
+   */
+  helpers?: string[];
+  /**
+   * Helpers that read only name='value' options, with the options each reads, e.g.
+   * { date: ["format", "timezone"] }. Other options, and plain values, are underlined as ignored.
+   */
+  namedOptionHelpers?: Record<string, string[]>;
+  /** Helpers whose timezone='…' / format='…' values get the time zone and date format pickers and checks */
+  dateHelpers?: string[];
+  /** The format a date helper uses when none is given (moment.js tokens), shown in messages */
+  defaultDateFormat?: string;
+  /** Helpers that take a whole variable group, like {{{json user}}}: the group gets a picker */
+  objectHelpers?: string[];
+  /** The groups offered in that picker */
+  objectGroups?: ObjectGroup[];
+  /** Variable groups whose fields can't all be listed (they come from the user's own data), so any field is allowed */
+  openGroups?: string[];
+  /** Helpers offered inside an empty ( ), like {{#if (eq …)}} */
+  subexpressionHelpers?: SubexpressionHelper[];
+}
+
+export interface TemplateConfig extends PickerRules {
   /** Turn the underlines off */
   validate: boolean;
   /** Variable roots from the suggestions, e.g. CONTACT, FLOW (used for the case check) */
@@ -23,40 +52,48 @@ export interface TemplateConfig {
   positionalHelpers: Record<string, string>;
   /** Every variable in the suggestions, e.g. CONTACT.email (to catch typos) */
   knownVariables: string[];
-  /** Groups whose fields aren't all listed (FLOW holds the flow's own variables), so any field is allowed */
+  /** Groups whose fields aren't all listed, so any field is allowed */
   openRoots: string[];
-  /** Helper names the backend understands */
+  /** Helper names the template engine runs */
   knownHelpers: string[];
+  /** True when the rules list every helper, so other names can be flagged as unknown */
+  strictHelpers: boolean;
+  defaultDateFormat?: string;
+  objectGroups: ObjectGroup[];
+  subexpressionHelpers: SubexpressionHelper[];
 }
 
-// Helpers built into Handlebars, and the ones the YourGPT backend registers (helper/handlebarsFunction.js)
+// Helpers built into Handlebars
 const BUILTIN_HELPERS = ["if", "unless", "each", "with", "lookup", "log"];
-const BACKEND_HELPERS = ["and", "concat", "date", "day", "eq", "gt", "includes", "isset", "jsonStringify", "lowercase", "lt", "not", "or", "safeHTML", "trim", "uppercase"];
-// Helpers that read name='value' options (helper/handlebarsFunction.js reads options.hash), never plain values only
-const NAMED_OPTION_HELPERS = ["date", "day"];
-// Variable groups whose fields come from the user's own data, so we can't list them all
-const DEFAULT_OPEN_ROOTS = ["FLOW", "TOOL_PARAMS", "SESSION_DATA", "CONTACT_DATA", "VISITOR_DATA"];
 
 const DEFAULT_CONFIG: TemplateConfig = {
   validate: true,
   variableRoots: [],
   positionalHelpers: {},
   knownVariables: [],
-  openRoots: DEFAULT_OPEN_ROOTS,
-  knownHelpers: [...BUILTIN_HELPERS, ...BACKEND_HELPERS],
+  openRoots: [],
+  knownHelpers: BUILTIN_HELPERS,
+  strictHelpers: false,
+  dateHelpers: [],
+  objectHelpers: [],
+  namedOptionHelpers: {},
+  objectGroups: [],
+  subexpressionHelpers: [],
 };
 
 export const templateConfigFacet = Facet.define<TemplateConfig, TemplateConfig>({
   combine: (values) => (values.length ? values[values.length - 1] : DEFAULT_CONFIG),
 });
 
-/** Build the validator's knowledge from the editor suggestions */
-export function buildTemplateConfig(suggestions: Array<{ value: string; type?: string }>, validate: boolean): TemplateConfig {
+/** Build the validator's knowledge from the editor suggestions and the template rules */
+export function buildTemplateConfig(suggestions: Array<{ value: string; type?: string }>, validate: boolean, rules: TemplateRules = {}): TemplateConfig {
   const roots = new Set<string>();
   const positionalHelpers: Record<string, string> = {};
   const knownVariables: string[] = [];
-  const openRoots = new Set(DEFAULT_OPEN_ROOTS);
-  const knownHelpers = new Set([...BUILTIN_HELPERS, ...BACKEND_HELPERS]);
+  const openRoots = new Set(rules.openGroups || []);
+  const namedOptionHelpers = rules.namedOptionHelpers || {};
+  const isNamedOnly = (name: string) => name in namedOptionHelpers;
+  const knownHelpers = new Set([...BUILTIN_HELPERS, ...(rules.helpers || []), ...Object.keys(namedOptionHelpers)]);
   for (const s of suggestions) {
     const value = (s.value || "").trim();
     const path = value.match(/^([A-Za-z_]\w*)\.\S/);
@@ -75,21 +112,35 @@ export function buildTemplateConfig(suggestions: Array<{ value: string; type?: s
       continue;
     }
     if (s.type === "function" || /\s/.test(value)) {
-      const inner = value.replace(/^\{/, "").replace(/\}$/, ""); // "{jsonStringify CONTACT}" (triple-brace snippet)
+      const inner = value.replace(/^\{/, "").replace(/\}$/, ""); // "{json user}" (triple-brace snippet)
       const name = tagHelperName(inner);
       if (name) knownHelpers.add(name);
-      if (/\w\s*=\s*['"]/.test(value)) continue; // helpers that really take name='…' (date, day)
-      if (!name || NAMED_OPTION_HELPERS.includes(name)) continue;
+      if (/\w\s*=\s*['"]/.test(value)) continue; // helpers that really take name='…'
+      if (!name || isNamedOnly(name)) continue;
       positionalHelpers[name] = value.includes("}}") || inner !== value ? "" : `{{${value}}}`;
       // Helpers used inside #if, like (and a b), take plain values too
       const subRe = /\(([A-Za-z_]\w*)\s/g;
       let sub: RegExpExecArray | null;
       while ((sub = subRe.exec(inner)) !== null) {
-        if (!(sub[1] in positionalHelpers) && !NAMED_OPTION_HELPERS.includes(sub[1])) positionalHelpers[sub[1]] = "";
+        if (!(sub[1] in positionalHelpers) && !isNamedOnly(sub[1])) positionalHelpers[sub[1]] = "";
       }
     }
   }
-  return { validate, variableRoots: Array.from(roots), positionalHelpers, knownVariables, openRoots: Array.from(openRoots), knownHelpers: Array.from(knownHelpers) };
+  return {
+    validate,
+    variableRoots: Array.from(roots),
+    positionalHelpers,
+    knownVariables,
+    openRoots: Array.from(openRoots),
+    knownHelpers: Array.from(knownHelpers),
+    strictHelpers: !!rules.helpers,
+    dateHelpers: rules.dateHelpers || [],
+    defaultDateFormat: rules.defaultDateFormat,
+    objectHelpers: rules.objectHelpers || [],
+    namedOptionHelpers,
+    objectGroups: rules.objectGroups || [],
+    subexpressionHelpers: rules.subexpressionHelpers || [],
+  };
 }
 
 /** Number of single-letter edits between two words (for "did you mean") */
@@ -273,17 +324,10 @@ function hasUnclosedQuote(content: string): boolean {
   return open !== null;
 }
 
-// Said on mistakes that make the backend give up on the whole text: Handlebars can't read it, so
-// compileTemplate sends the text as it is, with every {{ }} unfilled
+// Said on mistakes that stop Handlebars from compiling the text, so none of its {{ }} get filled in
 const BREAKS_ALL = "Until this is fixed, none of the {{ }} tags in this text will work.";
-// An unknown helper only fails when its tag runs (a tag inside an {{else}} may not run every time)
+// A missing helper only fails when its tag runs (a tag inside an {{else}} may not run every time)
 const BREAKS_WHEN_RUN = "When this tag runs, none of the {{ }} tags in this text will work.";
-
-// Options the backend's date helpers read (helper/handlebarsFunction.js); anything else is ignored
-const DATE_HELPER_OPTIONS: Record<string, string[]> = {
-  date: ["format", "timezone", "date"],
-  day: ["timezone", "date"],
-};
 
 /** `now` is the time used for format previews in messages: pass the same one to compare two checks */
 export function findTemplateIssues(text: string, config: TemplateConfig, cursor: number, now: Date = new Date()): TemplateIssue[] {
@@ -382,8 +426,8 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
       else add("warning", `${v.value} isn't in the variable list. Check the spelling: if it doesn't exist, it prints nothing. Click it to pick one.`, v.from, v.to);
     }
 
-    // Unknown helpers ({{uppercse …}}, {{#e …}}, (adn …), {{else iff …}}): the backend can't run the text at all
-    if (!trimmed.startsWith("/")) {
+    // Unknown helpers ({{uppercse …}}, {{#e …}}, (adn …), {{else iff …}}), when the rules list every helper
+    if (config.strictHelpers && !trimmed.startsWith("/")) {
       const helpers: Array<{ name: string; at: number }> = [];
       const first = isElse ? code.match(/^\s*~?\s*else\s+([A-Za-z_]\w*)/) : code.match(/^\s*~?\s*[#^]?\s*([A-Za-z_]\w*)(?=\s|\(|~|$)/);
       // A lone word ({{username}}) is a value, not a helper; it's a helper when it has arguments or opens a block
@@ -405,47 +449,64 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
       add("error", `${name} doesn't read name='value' arguments, so it gets nothing.${helperExample ? ` Use plain values in order, like ${helperExample}` : " Pick it again from the {{ list to get the right form."}`);
     }
 
-    // {{date}} / {{day}}: misspelled or unquoted options are silently ignored
-    if (DATE_HELPERS.includes(name)) {
-      const options = DATE_HELPER_OPTIONS[name] || [];
+    // Helpers that read only name='value' options (and date helpers): misspelled or unquoted options are silently ignored
+    const options: string[] | undefined = config.namedOptionHelpers[name];
+    const isDateHelper = config.dateHelpers.includes(name);
+    const defaultFormat = config.defaultDateFormat ? `the default format (${formatMomentPreview(config.defaultDateFormat, now)})` : "the default format";
+    if (options || isDateHelper) {
       for (const a of tagNamedArguments(tag)) {
         if (cursor >= a.from && cursor <= a.to) continue; // being typed
-        if (!options.includes(a.name)) {
-          if (name === "day" && a.name === "format") {
-            add("error", "day always prints the weekday name (like Tuesday), so format is ignored. Use {{date format='…'}} for other formats.", a.from, a.to);
+        if (options && !options.includes(a.name)) {
+          // A date helper without a format option (one that always prints the weekday, say): point to one that has it
+          const withFormat = a.name === "format" && isDateHelper ? config.dateHelpers.find((h) => h !== name && takesFormat(config, h)) : undefined;
+          if (withFormat) {
+            add("error", `${name} has no format option, so it's ignored. Use {{${withFormat} format='…'}} to choose a format.`, a.from, a.to);
             continue;
           }
           const guess = closestMatch(a.name, options);
-          const effect =
-            guess === "format" ? " and the default format (2026-12-01 13:45:00) is used" : guess === "timezone" ? " and the server's time zone is used" : guess === "date" ? " and today's date is used" : "";
+          const effect = !isDateHelper
+            ? ""
+            : guess === "format"
+              ? ` and ${defaultFormat} is used`
+              : guess === "timezone"
+                ? " and the default time zone is used"
+                : guess === "date"
+                  ? " and the current date is used"
+                  : "";
           add("error", `${name} has no "${a.name}" option, so it's ignored${effect}.${guess ? ` Did you mean ${guess}?` : ` It reads ${options.join(", ")}.`}`, a.from, a.to);
           continue;
         }
         if (!a.raw) {
           add("error", `${a.name}= has no value. Add one in quotes, or remove it.`, a.from, a.to);
-        } else if ((a.name === "format" || a.name === "timezone") && !/^['"(]/.test(a.raw) && !a.raw.includes(".")) {
+        } else if (isDateHelper && (a.name === "format" || a.name === "timezone") && !/^['"(]/.test(a.raw) && !a.raw.includes(".")) {
           // format=dddd is read as a variable called "dddd", which is empty
-          const fallback = a.name === "format" ? "default format" : "server's time zone";
-          add("error", `${a.raw} needs quotes. Without them it's read as a variable name, comes out empty, and the ${fallback} is used. Write ${a.name}='${a.raw}'.`, a.from, a.to);
+          const fallback = a.name === "format" ? defaultFormat : "the default time zone";
+          add("error", `${a.raw} needs quotes. Without them it's read as a variable name, comes out empty, and ${fallback} is used. Write ${a.name}='${a.raw}'.`, a.from, a.to);
         }
       }
-      // {{date CONTACT.created_at}}: the backend only reads date=…
+    }
+    if (options) {
+      // {{date user.created_at}}: only date=… is read
       for (const p of tagPositionalArguments(tag)) {
         if (cursor >= p.from && cursor <= p.to) continue;
-        add("error", `${name} only reads named options, so ${p.value} is ignored and it shows ${name === "day" ? "today's weekday" : "the current date and time"}. To use a date from a variable, write date=${p.value}.`, p.from, p.to);
+        const effect = isDateHelper ? " and the current date is used" : "";
+        const hint = options.includes("date") ? ` To use a date from a variable, write date=${p.value}.` : "";
+        add("error", `${name} only reads named options, so ${p.value} is ignored${effect}.${hint}`, p.from, p.to);
       }
-
+    }
+    if (isDateHelper) {
+      const hasFormat = takesFormat(config, name);
       for (const arg of tagArguments(tag)) {
         // Formats are checked while typing; a time zone waits until you're done (its picker is open meanwhile)
-        if (arg.name === "format" && name === "date" && !arg.value.trim()) {
-          add("error", "The format is empty, so the default format (2026-12-01 13:45:00) is used. Click to pick one.", arg.valueFrom - 1, arg.valueTo + 1);
+        if (arg.name === "format" && hasFormat && !arg.value.trim()) {
+          add("error", `The format is empty, so ${defaultFormat} is used. Click to pick one.`, arg.valueFrom - 1, arg.valueTo + 1);
           continue;
         }
         if (!arg.value || (arg.name === "timezone" && cursor >= arg.valueFrom && cursor <= arg.valueTo)) continue;
         if (arg.name === "timezone" && !isKnownTimezone(arg.value)) {
-          add("error", `Unknown time zone "${arg.value}", so the server's time zone is used. Click it to pick one from the list.`, arg.valueFrom, arg.valueTo);
+          add("error", `Unknown time zone "${arg.value}", so the default time zone is used. Click it to pick one from the list.`, arg.valueFrom, arg.valueTo);
         }
-        if (arg.name === "format" && name === "date") {
+        if (arg.name === "format" && hasFormat) {
           const problems = formatProblems(arg.value);
           if (problems.length) {
             const tz = tagArguments(tag).find((a) => a.name === "timezone")?.value;
@@ -487,7 +548,7 @@ function buildDecorations(state: EditorState): { issues: TemplateIssue[]; decora
   const text = state.doc.toString();
   const ranges = [];
 
-  // Make the variables, and the timezone='…' / format='…' values of {{date}} / {{day}}, look clickable
+  // Make the variables, the timezone='…' / format='…' values of date helpers and the groups of object helpers look clickable
   for (const tag of scanTags(text)) {
     if (!tag.closed) continue;
     for (const v of tagVariables(tag)) {
@@ -496,19 +557,19 @@ function buildDecorations(state: EditorState): { issues: TemplateIssue[]; decora
     // The tag itself and each ( … ) inside it, like {{#eq (day timezone='…') 'Sunday'}}
     for (const call of tagCalls(tag)) {
       const helper = tagHelperName(call.content);
-      if (OBJECT_HELPERS.includes(helper)) {
+      if (config.objectHelpers.includes(helper)) {
         const arg = objectArgument(call);
         if (arg && arg.value) ranges.push(pickerMark("object").range(arg.valueFrom, arg.valueTo));
         continue;
       }
-      if (!DATE_HELPERS.includes(helper)) continue;
+      if (!config.dateHelpers.includes(helper)) continue;
       // Only this call's own values (not those of a ( … ) nested inside it)
       const args = tagArguments(call).filter((a) => innermostCall(call, a.valueFrom) === call);
       const tz = args.find((a) => a.name === "timezone")?.value;
       for (const arg of args) {
         if (arg.valueTo <= arg.valueFrom) continue;
         if (arg.name === "timezone") ranges.push(pickerMark("timezone").range(arg.valueFrom, arg.valueTo));
-        if (arg.name === "format" && helper === "date") {
+        if (arg.name === "format" && takesFormat(config, helper)) {
           // Hover shows what the format prints right now
           const preview = formatMomentPreview(arg.value, new Date(), tz && isKnownTimezone(tz) ? tz : undefined);
           ranges.push(pickerMark("format", `Prints "${preview}". Click to pick a date format`).range(arg.valueFrom, arg.valueTo));
