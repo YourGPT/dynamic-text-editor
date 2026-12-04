@@ -159,32 +159,6 @@ export function editDistance(a: string, b: string): number {
   return row[b.length];
 }
 
-/**
- * A tag's own arguments: quoted text and ( … ) sub-expressions blanked out, so
- * {{#eq (day timezone='Asia/Kolkata') 'Sunday'}} doesn't count day's timezone= as eq's
- */
-function outerArguments(code: string): string {
-  let out = "";
-  let depth = 0;
-  let quote: string | null = null;
-  for (const ch of code) {
-    if (quote) {
-      if (ch === quote) quote = null;
-      out += " ";
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += " ";
-    } else if (ch === "(") {
-      depth++;
-      out += " ";
-    } else if (ch === ")") {
-      depth = Math.max(0, depth - 1);
-      out += " ";
-    } else out += depth ? " " : ch;
-  }
-  return out;
-}
-
 /** The closest known name, if it's only a small typo away */
 function closestMatch(word: string, candidates: string[]): string | null {
   let best: string | null = null;
@@ -446,12 +420,6 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
       }
     }
 
-    // name='value' arguments on a helper that only reads plain values in order
-    const helperExample = ownValue(config.positionalHelpers, name);
-    if (helperExample !== undefined && /[A-Za-z_]\w*\s*=/.test(outerArguments(code))) {
-      add("error", `${name} doesn't read name='value' arguments, so it gets nothing.${helperExample ? ` Use plain values in order, like ${helperExample}` : " Pick it again from the {{ list to get the right form."}`);
-    }
-
     // Option checks run for the tag and for each ( … ) call inside it, like {{#eq (day timezone='…') 'Sunday'}}
     const calls = tagCalls(tag);
     const outer = { tag, name };
@@ -460,6 +428,14 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
       if (!name) continue;
       // Only this call's own arguments (positions match the text)
       const tag = ownArguments(call, calls);
+      // name='value' arguments on a helper that only reads plain values in order
+      const helperExample = ownValue(config.positionalHelpers, name);
+      if (helperExample !== undefined) {
+        for (const a of tagNamedArguments(tag)) {
+          if (cursor >= a.from && cursor <= a.to) continue; // being typed
+          add("error", `${name} doesn't read name='value' arguments, so it gets nothing.${helperExample ? ` Use plain values in order, like ${helperExample}` : " Pick it again from the {{ list to get the right form."}`, a.from, a.to);
+        }
+      }
       // Helpers that read only name='value' options (and date helpers): misspelled or unquoted options are silently ignored
       const options = ownValue(config.namedOptionHelpers, name);
       const isDateHelper = config.dateHelpers.includes(name);

@@ -496,7 +496,7 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
   let controller: AbortController | null = null;
   let result = ""; // the current suggestion (edit modes)
   // The last request, so Try again repeats it exactly (a follow-up changes the suggestion it was asked about)
-  let lastRun: { mode: AIEditMode; instruction: string; previousResult?: string } | null = null;
+  let lastRun: { mode: AIEditMode; instruction: string; previousResult: string | null } | null = null;
   let items: MenuItem[] = [];
   let active = 0;
 
@@ -716,8 +716,10 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     ]);
   }
 
-  // A follow-up instruction changes the current suggestion instead of starting over
-  async function run(mode: AIEditMode, instruction: string, previousResult = mode === "edit" && result ? result : undefined) {
+  // A follow-up instruction changes the current suggestion instead of starting over. `null` means a fresh
+  // run: Try again passes it as is (an `undefined` would fall back to the default, the suggestion just shown)
+  async function run(mode: AIEditMode, instruction: string, previous: string | null = mode === "edit" && result ? result : null) {
+    const previousResult = previous ?? undefined;
     const handler = view.state.facet(aiEditFacet);
     if (!handler) return;
     if (mode === "edit" && !instruction.trim()) {
@@ -727,7 +729,7 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     controller?.abort();
     controller = new AbortController();
     const { signal } = controller;
-    lastRun = { mode, instruction, previousResult };
+    lastRun = { mode, instruction, previousResult: previous };
     const config = view.state.facet(templateConfigFacet);
     const request: AIEditRequest = {
       mode,

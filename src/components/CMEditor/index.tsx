@@ -18,6 +18,7 @@ const changeListenerCompartment = new Compartment();
 const templateConfigCompartment = new Compartment();
 const aiEditCompartment = new Compartment();
 const sendToChatCompartment = new Compartment();
+const historyCompartment = new Compartment();
 
 // Focus can move from the text into the editor's own popups (the {{ menu's search box, the Ask AI panel),
 // which are outside the text area, so a blur of the text doesn't mean the user left. This calls onLeave
@@ -115,7 +116,7 @@ function userEventOf(tr: Transaction) {
   return event ? [Transaction.userEvent.of(event)] : [];
 }
 
-// The menu's search box takes focus from the editor// The menu's search box takes focus from the editor, so the built-in close-on-blur is off. Close it
+// The menu's search box takes focus from the editor, so the built-in close-on-blur is off. Close it
 // here instead, once focus is outside the editor and its menu
 const closeMenuOnFocusOut = focusLeaveWatcher((view) => {
   if (completionStatus(view.state)) closeCompletion(view);
@@ -399,8 +400,8 @@ export const CMEditor = memo(
         // Placeholder (if provided)
         placeholderCompartment.of(placeholder ? placeholderExtension(placeholder) : []),
 
-        // History extension for undo/redo functionality
-        history(),
+        // Undo/redo. In a compartment so a whole new value can start a fresh history
+        historyCompartment.of(history()),
 
         // The host's onKeyDown sees each key first and can stop the editor's own handling with preventDefault().
         // Not while the {{ menu is open: Enter and the arrows pick from the menu then
@@ -638,7 +639,10 @@ export const CMEditor = memo(
           // Only move the cursor (and scroll the page to it) when the user is in this editor
           ...(focused ? { selection: { anchor: endNew }, scrollIntoView: true } : {}),
           annotations: [externalValue.of(true), ...(wholeNew ? [Transaction.addToHistory.of(false)] : [])],
+          // A whole new text drops the old undo steps: they'd put the previous text's edits into this one
+          ...(wholeNew ? { effects: historyCompartment.reconfigure([]) } : {}),
         });
+        if (wholeNew) view.dispatch({ effects: historyCompartment.reconfigure(history()) });
         // Not focused: bring the change into view inside the editor's own scroll box, without moving the page
         if (!focused && !wholeNew) scrollIntoEditorView(view, start, editorRef.current);
 
@@ -1366,11 +1370,12 @@ const EditorContainer = styled.div`
     display: flex;
     flex-direction: column;
   }
-  /* Flipped above the text when there's more room there: keep the gap on that side */
   /* Focusable so a click on its text keeps the focus in the editor; no ring for that */
   .cm-ai-panel:focus {
     outline: none;
   }
+
+  /* Flipped above the text when there's more room there: keep the gap on that side */
 
   .cm-ai-panel.cm-tooltip-above {
     margin-top: -6px;
