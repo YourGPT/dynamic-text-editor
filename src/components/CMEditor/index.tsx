@@ -139,6 +139,7 @@ function menuAutocompletion(suggestions: EditorSuggestion[]) {
 
 interface CMEditorProps {
   value: string;
+  documentId?: string | number; // Change with value when switching records to clear undo/redo history
   onChange: (value: string) => void;
   suggestions: EditorSuggestion[];
   placeholder?: string;
@@ -275,7 +276,7 @@ function scrollIntoEditorView(view: EditorView, pos: number, container: HTMLElem
 
 // Convert to memoized component with explicit props comparison and forward ref
 export const CMEditor = memo(
-  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true, onAIEdit, onSendToChat, sendToChatLabel = "Chat", templateRules }, ref) => {
+  forwardRef<CMEditorRef, CMEditorProps>(({ value, documentId, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true, onAIEdit, onSendToChat, sendToChatLabel = "Chat", templateRules }, ref) => {
     // Compared by content, so rules written inline don't rebuild the checks on every render
     const templateRulesRef = useRef(templateRules);
     templateRulesRef.current = templateRules;
@@ -301,6 +302,7 @@ export const CMEditor = memo(
     const sendToChatExtension = (on: boolean, label: string) =>
       on ? sendToChatFacet.of({ handler: (request) => sendToChatRef.current?.(request), label }) : [];
     const viewRef = useRef<EditorView | null>(null);
+    const previousDocumentIdRef = useRef(documentId);
     const initializedRef = useRef(false);
     const [isInitialized, setIsInitialized] = useState(false);
 
@@ -607,12 +609,14 @@ export const CMEditor = memo(
       viewRef.current.dispatch({ effects: sendToChatCompartment.reconfigure(sendToChatExtension(hasSendToChat, sendToChatLabel)) });
     }, [hasSendToChat, sendToChatLabel, isInitialized]);
 
-    // Update content when value prop changes with safer selection handling
+    // Update content and reset history when the host switches records, even if their text is identical
     useEffect(() => {
       if (!viewRef.current || !isInitialized) return;
 
+      const documentChanged = documentId !== previousDocumentIdRef.current;
+      previousDocumentIdRef.current = documentId;
       const currentValue = viewRef.current.state?.doc?.toString() || "";
-      if (value !== currentValue) {
+      if (value !== currentValue || documentChanged) {
         // Check if autocompletion is currently active
         const autocompleteActive = viewRef.current.dom.querySelector(".cm-tooltip-autocomplete") !== null;
 
@@ -630,14 +634,19 @@ export const CMEditor = memo(
         }
 
         const view = viewRef.current;
-        // A whole new text (a record loaded, the first value) isn't an edit to undo; a change to part of it
-        // (an AI suggestion applied to one sentence) is, so Ctrl+Z can take it back
-        const wholeNew = currentValue === "" || (start === 0 && endOld === currentValue.length);
+        // A new text starts a fresh undo history, so Ctrl+Z can't bring back the previous text or its edits.
+        // With documentId, a new ID marks it (a text loaded into an empty editor counts too, as when the ID
+        // changes before the record has loaded). Without it, the text counts as new when less than half of
+        // the old text is kept: records that only share a start like "You are a " or a final "."
+        const kept = start + (currentValue.length - endOld);
+        const wholeNew = documentChanged || currentValue === "" || (documentId === undefined && kept * 2 < currentValue.length);
         const focused = view.hasFocus;
+        // Same text under a new ID: only the history is reset, the cursor stays
+        const textChanged = endOld > start || endNew > start;
         view.dispatch({
           changes: { from: start, to: endOld, insert: next.slice(start, endNew) },
           // Only move the cursor (and scroll the page to it) when the user is in this editor
-          ...(focused ? { selection: { anchor: endNew }, scrollIntoView: true } : {}),
+          ...(focused && textChanged ? { selection: { anchor: endNew }, scrollIntoView: true } : {}),
           annotations: [externalValue.of(true), ...(wholeNew ? [Transaction.addToHistory.of(false)] : [])],
           // A whole new text drops the old undo steps: they'd put the previous text's edits into this one
           ...(wholeNew ? { effects: historyCompartment.reconfigure([]) } : {}),
@@ -656,7 +665,7 @@ export const CMEditor = memo(
           }, 10);
         }
       }
-    }, [value, isInitialized]);
+    }, [value, documentId, isInitialized]);
 
     // Apply single-line styling when multiLine is false
     useEffect(() => {
@@ -722,6 +731,7 @@ export const CMEditor = memo(
     // Custom comparison function to determine if re-render is needed
     return (
       prevProps.value === nextProps.value &&
+      prevProps.documentId === nextProps.documentId &&
       prevProps.className === nextProps.className &&
       prevProps.placeholder === nextProps.placeholder &&
       prevProps.onBlur === nextProps.onBlur &&
