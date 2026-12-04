@@ -190,12 +190,15 @@ const trackMouseSelection = EditorView.domEventHandlers({
   mousedown(event, view) {
     if (event.button !== 0 || !view.state.facet(aiEditFacet)) return false;
     view.dispatch({ effects: [setSelectingEffect.of(true), clickOnTextEffect.of(isOnText(view, event.clientX, event.clientY))] });
+    // Usually a mouseup; dragging the selected text (drag and drop), a cancelled pointer or leaving the
+    // window never sends one, and the toolbar would stay hidden until the next click
+    const ends: Array<[EventTarget, string]> = [[document, "mouseup"], [document, "dragend"], [document, "pointercancel"], [window, "blur"]];
     const done = () => {
-      document.removeEventListener("mouseup", done, true);
+      for (const [target, type] of ends) target.removeEventListener(type, done, true);
       // After CodeMirror has applied the final selection
       setTimeout(() => view.dispatch({ effects: setSelectingEffect.of(false) }));
     };
-    document.addEventListener("mouseup", done, true);
+    for (const [target, type] of ends) target.addEventListener(type, done, true);
     return false;
   },
 });
@@ -288,8 +291,10 @@ function keepOuterWhitespace(original: string, replacement: string): string {
 function newErrors(state: EditorState, from: number, to: number, replacement: string): TemplateIssue[] {
   const config = { ...state.facet(templateConfigFacet), validate: true };
   const doc = state.doc.toString();
-  const before = findTemplateIssues(doc, config, -1).filter((i) => i.severity === "error");
-  const after = findTemplateIssues(doc.slice(0, from) + replacement + doc.slice(to), config, -1).filter((i) => i.severity === "error");
+  // Same clock for both: messages include a preview of the current time, which must not count as a change
+  const now = new Date();
+  const before = findTemplateIssues(doc, config, -1, now).filter((i) => i.severity === "error");
+  const after = findTemplateIssues(doc.slice(0, from) + replacement + doc.slice(to), config, -1, now).filter((i) => i.severity === "error");
   const end = from + replacement.length;
   const oldMessages = new Set(before.map((i) => i.message));
   return after.filter((i) => (i.to > from && i.from < end) || !oldMessages.has(i.message));
@@ -394,13 +399,28 @@ const toolbarField = StateField.define<{ key: string; tooltip: Tooltip | null }>
 const coverWatcher = ViewPlugin.fromClass(
   class {
     private onScroll = () => this.schedule();
+    private listening = false;
 
     constructor(private view: EditorView) {
-      window.addEventListener("scroll", this.onScroll, { capture: true, passive: true });
-      window.addEventListener("resize", this.onScroll, { passive: true });
+      this.listen(!!view.state.facet(aiEditFacet));
+    }
+
+    /** Page scroll and resize listeners only while Ask AI is turned on in this editor */
+    private listen(on: boolean) {
+      if (on === this.listening) return;
+      this.listening = on;
+      if (on) {
+        window.addEventListener("scroll", this.onScroll, { capture: true, passive: true });
+        window.addEventListener("resize", this.onScroll, { passive: true });
+      } else {
+        window.removeEventListener("scroll", this.onScroll, { capture: true });
+        window.removeEventListener("resize", this.onScroll);
+      }
     }
 
     update(update: ViewUpdate) {
+      this.listen(!!update.state.facet(aiEditFacet));
+      if (!this.listening) return;
       if (update.docChanged || update.selectionSet || update.geometryChanged || update.transactions.length) this.schedule();
     }
 
@@ -545,20 +565,28 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     renderMenu(list, "Quick actions");
   }
 
-  function setBusy(busy: boolean) {
+  let busy = false;
+
+  // Stop waiting for the AI and go back to the last suggestion (or the start)
+  function stopRun() {
+    controller?.abort();
+    setBusy(false);
+    if (result) showResultMenu([]);
+    else startMenu();
+    input.focus();
+  }
+
+  function setBusy(next: boolean) {
+    busy = next;
     dom.classList.toggle("is-busy", busy);
-    input.disabled = busy;
+    // Read-only, not disabled: a disabled field drops the focus, and Escape (stop) would no longer reach the panel
+    input.readOnly = busy;
     if (busy) {
       status.replaceChildren(el("span", "cm-ai-dots"), el("span", "", "AI is writing…"));
       const stop = el("button", "cm-ai-stop");
       stop.type = "button";
       stop.append(icon("stop", 12), el("span", "", "Stop"));
-      stop.addEventListener("click", () => {
-        controller?.abort();
-        setBusy(false);
-        if (result) showResultMenu([]);
-        else startMenu();
-      });
+      stop.addEventListener("click", stopRun);
       status.appendChild(stop);
       menu.replaceChildren();
     } else {
@@ -568,6 +596,8 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
 
   function closePanel(refocus = true) {
     controller?.abort();
+    // Removing a focused field sends no blur, so the host's onBlur would never hear that focus left
+    if (!refocus && dom.contains(document.activeElement)) (document.activeElement as HTMLElement).blur();
     view.dispatch({ effects: closePanelEffect.of(null) });
     if (refocus) view.focus();
   }
@@ -724,15 +754,17 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     }
   }
 
-  send.addEventListener("click", () => run("edit", input.value));
+  send.addEventListener("click", () => {
+    if (!busy) run("edit", input.value);
+  });
   input.addEventListener("input", autoSize);
   input.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      // Don't let Escape reach a surrounding modal
-      e.preventDefault();
-      e.stopPropagation();
-      closePanel();
-    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    // Escape is handled by onEscape; nothing else runs while the AI is writing
+    if (busy) {
+      if (e.key === "Enter") e.preventDefault();
+      return;
+    }
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       if (!items.length || input.value.includes("\n")) return;
       e.preventDefault();
       highlight((active + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
@@ -749,6 +781,16 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     if (!dom.contains(e.target as Node)) closePanel(false);
   };
 
+  // Escape stops a running request, otherwise closes the panel. Listened on the window, before anything
+  // else: a surrounding dialog (Radix) listens on the document in the capture phase and would close itself
+  const onEscape = (e: KeyboardEvent) => {
+    if (e.key !== "Escape" || !dom.contains(document.activeElement)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (busy) stopRun();
+    else closePanel();
+  };
+
   startMenu();
   autoSize();
 
@@ -758,6 +800,7 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
       autoSize();
       input.focus();
       document.addEventListener("mousedown", onOutside, true);
+      window.addEventListener("keydown", onEscape, true);
       if (range.autoRun) run(range.autoRun, "");
     },
     // Without room for the whole panel the editor sizes it to the free space, which doesn't
@@ -770,6 +813,7 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     destroy: () => {
       controller?.abort();
       document.removeEventListener("mousedown", onOutside, true);
+      window.removeEventListener("keydown", onEscape, true);
     },
   };
 }

@@ -124,7 +124,6 @@ export function findVariableTarget(state: EditorState, pos: number, roots: strin
     if (!token || !hasKnownRoot(token.value, roots)) return null;
     const onlyThis = !tag.closed && tag.content.trim() === token.value;
     return { ...token, close: onlyThis ? (tag.triple ? "}}}" : "}}") : "" };
-    return null;
   }
   return null;
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useMemo, memo, forwardRef, useImperativeHandle } from "react";
 import { styled } from "styled-components";
 import { EditorState, StateField, Transaction, Compartment } from "@codemirror/state";
-import { EditorView, Decoration, DecorationSet, keymap, WidgetType } from "@codemirror/view";
+import { EditorView, Decoration, DecorationSet, keymap, ViewPlugin, WidgetType } from "@codemirror/view";
 import { autocompletion, startCompletion, completionKeymap, completionStatus, closeCompletion } from "@codemirror/autocomplete";
 import { categoryField, createCompletionSource, EditorSuggestion, menuHeaderPlugin, menuSearchField, openPickerOnClick, renderMenuOption, shouldOpenMenu } from "./completion";
 import { buildTemplateConfig, templateConfigFacet, templateIssuesField } from "./validator";
@@ -18,15 +18,38 @@ const templateConfigCompartment = new Compartment();
 const aiEditCompartment = new Compartment();
 const sendToChatCompartment = new Compartment();
 
+// Focus can move from the text into the editor's own popups (the {{ menu's search box, the Ask AI panel),
+// which are outside the text area, so a blur of the text doesn't mean the user left. This calls onLeave
+// once focus has settled outside the editor and all its popups (a click elsewhere, Tab, another window).
+// It listens on the whole editor: CodeMirror's own event handlers only see events from the text area.
+function focusLeaveWatcher(onLeave: (view: EditorView) => void) {
+  return ViewPlugin.fromClass(
+    class {
+      private destroyed = false;
+      constructor(private view: EditorView) {
+        view.dom.addEventListener("focusout", this.onFocusOut);
+      }
+      private onFocusOut = (event: FocusEvent) => {
+        const next = event.relatedTarget as Node | null;
+        if (next && this.view.dom.contains(next)) return;
+        // After the focus change is done (a click focuses its target after mousedown)
+        setTimeout(() => {
+          if (this.destroyed) return;
+          if (!document.hasFocus() || !this.view.dom.contains(document.activeElement)) onLeave(this.view);
+        });
+      };
+      destroy() {
+        this.destroyed = true;
+        this.view.dom.removeEventListener("focusout", this.onFocusOut);
+      }
+    }
+  );
+}
+
 // The menu's search box takes focus from the editor, so the built-in close-on-blur is off. Close it
-// here instead, once focus goes anywhere outside the editor and its menu (a click elsewhere, Tab)
-const closeMenuOnFocusOut = EditorView.domEventHandlers({
-  focusout(event, view) {
-    const next = event.relatedTarget as Node | null;
-    if (next && view.dom.contains(next)) return false;
-    if (completionStatus(view.state)) closeCompletion(view);
-    return false;
-  },
+// here instead, once focus is outside the editor and its menu
+const closeMenuOnFocusOut = focusLeaveWatcher((view) => {
+  if (completionStatus(view.state)) closeCompletion(view);
 });
 
 // The {{ dropdown: search header, categories, and the timezone / date-format pickers
@@ -170,6 +193,9 @@ export const CMEditor = memo(
     aiEditRef.current = onAIEdit;
     const sendToChatRef = useRef(onSendToChat);
     sendToChatRef.current = onSendToChat;
+    // Latest onBlur, called when focus leaves the editor and its popups (not when it moves into them)
+    const onBlurRef = useRef(onBlur);
+    onBlurRef.current = onBlur;
     const sendToChatExtension = (on: boolean, label: string) =>
       on ? sendToChatFacet.of({ handler: (request) => sendToChatRef.current?.(request), label }) : [];
     const viewRef = useRef<EditorView | null>(null);
@@ -396,12 +422,6 @@ export const CMEditor = memo(
               console.log("[CMEditor] No maxCharCount, allowing default paste");
               return false;
             },
-            blur: () => {
-              if (onBlur) {
-                onBlur({ target: { value: viewRef.current?.state?.doc?.toString() || "" } });
-              }
-              return false;
-            },
             keydown: (event) => {
               if (onKeyDown) {
                 onKeyDown(event);
@@ -425,6 +445,7 @@ export const CMEditor = memo(
         // "Edit with AI" on selected text (only when the host passes onAIEdit)
         aiEditCompartment.of(onAIEdit ? aiEditFacet.of((request, signal) => aiEditRef.current!(request, signal)) : []),
         aiEditExtension,
+        focusLeaveWatcher((view) => onBlurRef.current?.({ target: { value: view.state.doc.toString() } })),
         sendToChatCompartment.of(sendToChatExtension(!!onSendToChat, sendToChatLabel)),
 
         // Update parent on changes - in a compartment so it can be reconfigured when onChange changes
@@ -601,9 +622,9 @@ export const CMEditor = memo(
             console.log("[CMEditor] No maxCharCount in input handler, allowing default paste");
             return false;
           },
-          // blur and keydown are handled only in eventHandlersCompartment, which is reconfigured when the props
-          // change. Handlers here are created once at mount, so a copy here would call the first render's
-          // onBlur/onKeyDown on every event, on top of the current ones.
+          // keydown is handled only in eventHandlersCompartment, which is reconfigured when the props change,
+          // and onBlur by focusLeaveWatcher. Handlers here are created once at mount, so a copy here would call
+          // the first render's onBlur/onKeyDown on every event, on top of the current ones.
         }),
 
         // Add a state field to enforce the character limit
@@ -707,12 +728,6 @@ export const CMEditor = memo(
       if (!viewRef.current || !isInitialized) return;
 
       const newEventHandlers = EditorView.domEventHandlers({
-        blur: () => {
-          if (onBlur) {
-            onBlur({ target: { value: viewRef.current?.state?.doc?.toString() || "" } });
-          }
-          return false;
-        },
         keydown: (event) => {
           if (onKeyDown) {
             onKeyDown(event);
@@ -1052,6 +1067,9 @@ const EditorContainer = styled.div`
   }
 
   .cm-tooltip {
+    /* Popups (the {{ menu, Ask AI) sit inside the editor: don't inherit its line height
+       (single-line mode sets 38px for the text, which made every row and the search box tall) */
+    line-height: 1.43;
     background-color: hsl(var(--background));
     border: 1px solid hsl(var(--border));
     border-radius: 4px;

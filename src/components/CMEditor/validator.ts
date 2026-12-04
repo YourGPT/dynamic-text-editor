@@ -32,6 +32,8 @@ export interface TemplateConfig {
 // Helpers built into Handlebars, and the ones the YourGPT backend registers (helper/handlebarsFunction.js)
 const BUILTIN_HELPERS = ["if", "unless", "each", "with", "lookup", "log"];
 const BACKEND_HELPERS = ["and", "concat", "date", "day", "eq", "gt", "includes", "isset", "jsonStringify", "lowercase", "lt", "not", "or", "safeHTML", "trim", "uppercase"];
+// Helpers that read name='value' options (helper/handlebarsFunction.js reads options.hash), never plain values only
+const NAMED_OPTION_HELPERS = ["date", "day"];
 // Variable groups whose fields come from the user's own data, so we can't list them all
 const DEFAULT_OPEN_ROOTS = ["FLOW", "TOOL_PARAMS", "SESSION_DATA", "CONTACT_DATA", "VISITOR_DATA"];
 
@@ -65,18 +67,25 @@ export function buildTemplateConfig(suggestions: Array<{ value: string; type?: s
       if (/your_|\{|\}/.test(value)) openRoots.add(path[1]);
       continue;
     }
+    // A signature written as documentation, like "eq(a, b)" or "date(date, format, timezone)": it names a
+    // helper but isn't a snippet, so it says nothing about how the helper takes its values
+    const signature = value.match(/^([A-Za-z_][\w ]*?)\s*\(.*\)$/);
+    if (signature) {
+      if (!signature[1].includes(" ")) knownHelpers.add(signature[1]);
+      continue;
+    }
     if (s.type === "function" || /\s/.test(value)) {
       const inner = value.replace(/^\{/, "").replace(/\}$/, ""); // "{jsonStringify CONTACT}" (triple-brace snippet)
       const name = tagHelperName(inner);
       if (name) knownHelpers.add(name);
       if (/\w\s*=\s*['"]/.test(value)) continue; // helpers that really take name='…' (date, day)
-      if (!name) continue;
+      if (!name || NAMED_OPTION_HELPERS.includes(name)) continue;
       positionalHelpers[name] = value.includes("}}") || inner !== value ? "" : `{{${value}}}`;
       // Helpers used inside #if, like (and a b), take plain values too
       const subRe = /\(([A-Za-z_]\w*)\s/g;
       let sub: RegExpExecArray | null;
       while ((sub = subRe.exec(inner)) !== null) {
-        if (!(sub[1] in positionalHelpers)) positionalHelpers[sub[1]] = "";
+        if (!(sub[1] in positionalHelpers) && !NAMED_OPTION_HELPERS.includes(sub[1])) positionalHelpers[sub[1]] = "";
       }
     }
   }
@@ -276,7 +285,8 @@ const DATE_HELPER_OPTIONS: Record<string, string[]> = {
   day: ["timezone", "date"],
 };
 
-export function findTemplateIssues(text: string, config: TemplateConfig, cursor: number): TemplateIssue[] {
+/** `now` is the time used for format previews in messages: pass the same one to compare two checks */
+export function findTemplateIssues(text: string, config: TemplateConfig, cursor: number, now: Date = new Date()): TemplateIssue[] {
   const issues: TemplateIssue[] = [];
   const stack: Array<{ name: string; tag: TemplateTag; sawElse: boolean }> = [];
   const rootsLower = new Map(config.variableRoots.map((r) => [r.toLowerCase(), r]));
@@ -439,7 +449,7 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
           const problems = formatProblems(arg.value);
           if (problems.length) {
             const tz = tagArguments(tag).find((a) => a.name === "timezone")?.value;
-            const preview = formatMomentPreview(arg.value, new Date(), tz && isKnownTimezone(tz) ? tz : undefined);
+            const preview = formatMomentPreview(arg.value, now, tz && isKnownTimezone(tz) ? tz : undefined);
             add("error", `This prints "${preview}". ${problems.join(" ")} Click to pick a ready format.`, arg.valueFrom, arg.valueTo);
           }
         }
@@ -514,11 +524,15 @@ function buildDecorations(state: EditorState): { issues: TemplateIssue[]; decora
   return { issues, decorations: Decoration.set(ranges, true) };
 }
 
+const lineHasTag = (state: EditorState, pos: number) => state.doc.lineAt(pos).text.includes("{{");
+
 /** Holds the current problems and their underlines */
 export const templateIssuesField = StateField.define<{ issues: TemplateIssue[]; decorations: DecorationSet }>({
   create: (state) => buildDecorations(state),
   update(value, tr) {
-    if (tr.docChanged || tr.selection || tr.reconfigured) return buildDecorations(tr.state);
+    if (tr.docChanged || tr.reconfigured) return buildDecorations(tr.state);
+    // The cursor only matters inside a tag (the tag being typed isn't flagged): skip moves between lines without one
+    if (tr.selection && (lineHasTag(tr.startState, tr.startState.selection.main.head) || lineHasTag(tr.state, tr.state.selection.main.head))) return buildDecorations(tr.state);
     return value;
   },
   // Drawn inside the {{ }} highlight, so the highlight stays one piece instead of being split around them
