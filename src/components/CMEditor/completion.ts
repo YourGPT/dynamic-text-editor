@@ -4,10 +4,10 @@
 
 import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import { EditorView, ViewPlugin, ViewUpdate } from "@codemirror/view";
-import { Completion, CompletionContext, CompletionResult, completionStatus, startCompletion } from "@codemirror/autocomplete";
-import { findPickerTarget, hasKnownRoot, PickerTarget, scanTags, tagVariables } from "./templateTags";
+import { acceptCompletion, closeCompletion, Completion, CompletionContext, CompletionResult, completionStatus, moveCompletionSelection, startCompletion } from "@codemirror/autocomplete";
+import { findPickerTarget, findSubexpressionAt, hasKnownRoot, PickerTarget, scanTags, tagVariables } from "./templateTags";
 import { editDistance, templateConfigFacet } from "./validator";
-import { DATE_FORMAT_PRESETS, formatMomentPreview, getTimezones, isKnownTimezone, timezoneDetail, timezoneSearchText } from "./pickers";
+import { DATE_FORMAT_PRESETS, formatMomentPreview, getTimezones, isKnownTimezone, OBJECT_GROUPS, SUBEXPRESSION_HELPERS, timezoneDetail, timezoneSearchText } from "./pickers";
 
 export interface EditorSuggestion {
   value: string;
@@ -18,7 +18,7 @@ export interface EditorSuggestion {
   type?: string;
 }
 
-type OptionKind = "suggestion" | "variable" | "timezone" | "format";
+type OptionKind = "suggestion" | "variable" | "timezone" | "format" | "object" | "helper";
 
 export interface MenuOption extends Completion {
   kind: OptionKind;
@@ -40,6 +40,18 @@ export const categoryField = StateField.define<string | null>({
   update(value, tr) {
     for (const e of tr.effects) if (e.is(setCategoryEffect)) value = e.value;
     return value;
+  },
+});
+
+// What was typed in the dropdown's own search field; null = search by the text in the tag
+export const setMenuSearchEffect = StateEffect.define<string | null>();
+
+export const menuSearchField = StateField.define<string | null>({
+  create: () => null,
+  update(value, tr) {
+    for (const e of tr.effects) if (e.is(setMenuSearchEffect)) return e.value;
+    // Typing in the editor or moving the cursor searches by the tag's text again
+    return tr.docChanged || tr.selection ? null : value;
   },
 });
 
@@ -158,10 +170,10 @@ function cachedTimezoneDetail(zone: string, now: Date): string {
   return text;
 }
 
-function timezoneResult(target: PickerTarget): { result: CompletionResult; query: string } | null {
+function timezoneResult(target: PickerTarget, typed: string | null): { result: CompletionResult; query: string } | null {
   // A valid zone (e.g. just clicked on it): show the whole list, current one first.
   // Otherwise the value is being edited, so search by what's there now.
-  const query = getTimezones().includes(target.value) ? "" : target.value;
+  const query = typed ?? (getTimezones().includes(target.value) ? "" : target.value);
   const tokens = searchTokens(query.replace(/[/_]/g, " "));
   const now = new Date();
   // Also match with spaces ignored, so "NewYork" finds New_York
@@ -198,8 +210,8 @@ function timezoneResult(target: PickerTarget): { result: CompletionResult; query
   return { result: { from: target.valueFrom, to: target.valueTo, options, filter: false }, query };
 }
 
-function formatResult(target: PickerTarget): { result: CompletionResult; query: string } | null {
-  const query = DATE_FORMAT_PRESETS.some((p) => p.format === target.value) ? "" : target.value;
+function formatResult(target: PickerTarget, typed: string | null): { result: CompletionResult; query: string } | null {
+  const query = typed ?? (DATE_FORMAT_PRESETS.some((p) => p.format === target.value) ? "" : target.value);
   const tokens = searchTokens(query);
   const now = new Date();
   const zone = target.timezone && isKnownTimezone(target.timezone) ? target.timezone : undefined;
@@ -229,6 +241,68 @@ function formatResult(target: PickerTarget): { result: CompletionResult; query: 
   return { result: { from: target.valueFrom, to: target.valueTo, options, filter: false }, query };
 }
 
+/** Variable groups for {{{jsonStringify …}}}: those this editor knows (all when it lists none), current first */
+function objectResult(target: PickerTarget, typed: string | null, roots: string[]): { result: CompletionResult; query: string } | null {
+  const known = (name: string) => !roots.length || roots.includes(name) || roots.includes(name.replace(/_DATA$/, ""));
+  const groups = OBJECT_GROUPS.filter((g) => known(g.name));
+  const current = groups.find((g) => g.name === target.value);
+  // Clicked on a valid group: show them all. Otherwise search by what's there now.
+  const query = typed ?? (current ? "" : target.value);
+  const tokens = searchTokens(query.replace(/_/g, " "));
+  let list = groups.filter((g) => tokens.every((t) => `${g.name.replace(/_/g, " ")} ${g.description}`.toLowerCase().includes(t)));
+  if (current && !tokens.length) list = [current, ...list.filter((g) => g !== current)];
+  if (!list.length) return null;
+  const options: MenuOption[] = list.map((g) => ({
+    kind: "object",
+    label: g.name,
+    apply: g.name,
+    description: g.description,
+    current: g === current,
+  }));
+  return { result: { from: target.valueFrom, to: target.valueTo, options, filter: false }, query };
+}
+
+// ---- Closing tags and else ----
+
+/** Block names still open at pos, innermost last ({{#if …}} without its {{/if}} yet) */
+function openBlocksBefore(text: string): string[] {
+  const stack: string[] = [];
+  const re = /\{\{\{?~?\s*([#/])\s*([A-Za-z_][\w-]*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m[1] === "#") stack.push(m[2]);
+    else {
+      const at = stack.lastIndexOf(m[2]);
+      if (at >= 0) stack.splice(at);
+    }
+  }
+  return stack;
+}
+
+/**
+ * Options for a closing tag ({{/…) or an {{else: the block to close or "else", never a whole snippet.
+ * Null when the tag is neither, so the normal search runs.
+ */
+function structuralOptions(state: EditorState, tag: TagContext, query: string): MenuOption[] | null {
+  const typed = query.trim();
+  const closing = tag.triple ? "}}}" : "}}";
+  const finish = (text: string) => (tag.closed ? text : `${text}${closing}`);
+  const open = openBlocksBefore(state.sliceDoc(0, tag.from));
+  if (typed.startsWith("/")) {
+    const name = typed.slice(1).trim().toLowerCase();
+    return open
+      .slice()
+      .reverse()
+      .filter((block, i, all) => all.indexOf(block) === i && block.toLowerCase().startsWith(name))
+      .map((block) => ({ kind: "suggestion", label: `/${block}`, apply: finish(`/${block}`), description: `Closes the {{#${block}}} block` }));
+  }
+  if (typed.length >= 2 && "else".startsWith(typed) && /^[a-z]+$/.test(typed) && open.length) {
+    const block = open[open.length - 1];
+    return [{ kind: "suggestion", label: "else", apply: finish("else"), description: `The text after it shows when the {{#${block}}} check is false` }];
+  }
+  return null;
+}
+
 // ---- The completion source ----
 
 function categoriesOf(items: EditorSuggestion[]): string[] {
@@ -242,15 +316,19 @@ export function createCompletionSource(suggestions: EditorSuggestion[]) {
   const variables = suggestions.filter(isVariableSuggestion);
   const variableCategories = categoriesOf(variables);
   const roots = Array.from(new Set(variables.map((v) => v.value.trim().split(".")[0])));
+  // Editors that list helper functions (not only variables) also get helper suggestions inside ( )
+  const hasHelpers = suggestions.some((s) => s.type === "function");
 
   return (context: CompletionContext): CompletionResult | null => {
     const { state, pos } = context;
     const line = state.doc.lineAt(pos);
     const remember = (st: MenuState) => context.view && menuStates.set(context.view, st);
+    const typed = state.field(menuSearchField, false) ?? null;
 
     const picker = findPickerTarget(line.text, line.from, pos);
     if (picker) {
-      const res = picker.kind === "timezone" ? timezoneResult(picker) : formatResult(picker);
+      const res =
+        picker.kind === "timezone" ? timezoneResult(picker, typed) : picker.kind === "format" ? formatResult(picker, typed) : objectResult(picker, typed, roots);
       if (res) remember({ mode: picker.kind, query: res.query, count: res.result.options.length, categories: [], active: null });
       return res ? res.result : null;
     }
@@ -259,7 +337,7 @@ export function createCompletionSource(suggestions: EditorSuggestion[]) {
     if (variable) {
       const current = variables.find((v) => v.value === variable.value);
       // Clicked on a valid variable: show them all, current first. Otherwise search by what's typed.
-      const query = current ? "" : variable.value;
+      const query = typed ?? (current ? "" : variable.value);
       const tokens = searchTokens(query);
       const activeVar = state.field(categoryField, false) ?? null;
       const pool = activeVar ? variables.filter((v) => v.category === activeVar) : variables;
@@ -275,7 +353,7 @@ export function createCompletionSource(suggestions: EditorSuggestion[]) {
       }
       const groupedVars = !tokens.length && !activeVar && variableCategories.length > 1;
       // The current variable comes first (and its group, when grouped), so Enter keeps it
-      if (current) list = [current, ...list.filter((v) => v !== current)];
+      if (current && !tokens.length) list = [current, ...list.filter((v) => v !== current)];
       const sectionRank = (category?: string) =>
         current && category === current.category ? -1 : category ? variableCategories.indexOf(category) : variableCategories.length;
       const options: MenuOption[] = list.map((v) => ({
@@ -292,10 +370,54 @@ export function createCompletionSource(suggestions: EditorSuggestion[]) {
       return { from: variable.from, to: variable.to, options, filter: false };
     }
 
+    // At the start of a ( … ) inside a tag: offer the helpers that give a value there
+    const sub = hasHelpers ? findSubexpressionAt(line.text, line.from, pos) : null;
+    const typedName = sub ? state.sliceDoc(sub.contentFrom, pos).match(/^(\s*)([A-Za-z_]\w*)?$/) : null;
+    if (sub && typedName) {
+      const nameFrom = sub.contentFrom + typedName[1].length;
+      const nameTo = pos + (state.sliceDoc(pos, sub.contentTo).match(/^\w*/) || [""])[0].length;
+      // No ) yet, like {{#eq (day'Sunday'}}: what follows belongs to the outer helper, so insert the
+      // whole example with its ) right after the name (and a space before what follows)
+      const parenClosed = state.sliceDoc(sub.contentTo, sub.contentTo + 1) === ")";
+      const after = state.sliceDoc(nameTo, nameTo + 1);
+      const closeParen = parenClosed ? "" : `)${after && !/\s/.test(after) ? " " : ""}`;
+      // Already has values after the name: only swap the name. Empty ( ): insert a whole example
+      const hasValues = parenClosed && state.sliceDoc(nameTo, sub.contentTo).trim().length > 0;
+      // Empty () stuck to the next value, like ()'Sunday': also replace the ) to add a space after it
+      const afterParen = parenClosed ? state.sliceDoc(sub.contentTo + 1, sub.contentTo + 2) : "";
+      const spaceAfter = parenClosed && !hasValues && afterParen !== "" && !/[\s)}]/.test(afterParen);
+      const query = typed ?? (typedName[2] || "");
+      const tokens = searchTokens(query);
+      // A few letters are the start of a name (g -> gt); longer searches also look in the descriptions
+      const name = query.trim().toLowerCase();
+      const list = sortByRank(
+        SUBEXPRESSION_HELPERS.filter((h) =>
+          name.length < 3 ? h.name.toLowerCase().startsWith(name) : tokens.every((t) => `${h.name} ${h.description}`.toLowerCase().includes(t))
+        ),
+        (h) => (h.name.toLowerCase().startsWith(name) ? 0 : 1)
+      );
+      const options: MenuOption[] = list.map((h) => ({
+        kind: "helper",
+        label: h.name,
+        apply: hasValues ? h.name : `${h.snippet}${spaceAfter ? ") " : closeParen}`,
+        description: h.description,
+        meta: hasValues ? undefined : `(${h.snippet})`,
+      }));
+      remember({ mode: "helper", query, count: options.length, categories: [], active: null });
+      const to = hasValues || !parenClosed ? nameTo : spaceAfter ? sub.contentTo + 1 : sub.contentTo;
+      if (options.length) return { from: nameFrom, to, options, filter: false };
+    }
+
     const tag = findTagContext(state, pos);
     if (!tag) return null;
 
-    const query = state.sliceDoc(tag.from, pos);
+    const query = typed ?? state.sliceDoc(tag.from, pos);
+    // {{/… and {{else: offer only the closing tag or else, so Enter can't drop a new snippet inside them
+    const structural = typed === null ? structuralOptions(state, tag, query) : null;
+    if (structural) {
+      remember({ mode: "suggestion", query, count: structural.length, categories: [], active: null });
+      return structural.length ? { from: tag.from, to: tag.to, options: structural, filter: false } : null;
+    }
     const tokens = searchTokens(query);
     const active = state.field(categoryField, false) ?? null;
     const pool = active ? suggestions.filter((s) => s.category === active) : suggestions;
@@ -390,6 +512,8 @@ const PLACEHOLDERS: Record<OptionKind, string> = {
   variable: "Search variables…",
   timezone: "Search time zones (city, country, EST, IST…)",
   format: "Search date formats…",
+  object: "Search variable groups…",
+  helper: "Search helpers…",
 };
 
 export const menuHeaderPlugin = ViewPlugin.fromClass(
@@ -398,14 +522,66 @@ export const menuHeaderPlugin = ViewPlugin.fromClass(
     constructor(readonly view: EditorView) {}
 
     update(update: ViewUpdate) {
-      // Forget the category once the dropdown closes, so it opens on "All" next time
-      if (completionStatus(update.state) === null && update.state.field(categoryField, false)) {
+      // Forget the category and the typed search once the dropdown closes, so it opens fresh next time
+      if (completionStatus(update.state) === null && (update.state.field(categoryField, false) || update.state.field(menuSearchField, false) !== null)) {
         setTimeout(() => {
-          if (this.view.dom.isConnected) this.view.dispatch({ effects: setCategoryEffect.of(null) });
+          if (this.view.dom.isConnected) this.view.dispatch({ effects: [setCategoryEffect.of(null), setMenuSearchEffect.of(null)] });
         }, 0);
+      }
+      // The search field closed with the dropdown: give the typing back to the editor
+      if (completionStatus(update.state) === null && completionStatus(update.startState) !== null && this.searchFocused) {
+        this.searchFocused = false;
+        this.view.focus();
       }
       cancelAnimationFrame(this.frame);
       this.frame = requestAnimationFrame(() => this.sync());
+    }
+
+    searchFocused = false;
+
+    /** The search field: a real input, so the list can be searched without touching the text */
+    private buildSearch(header: HTMLElement): HTMLElement {
+      const search = header.appendChild(document.createElement("div"));
+      search.className = "cm-menu-search";
+      search.innerHTML = SEARCH_ICON;
+      const input = search.appendChild(document.createElement("input"));
+      input.className = "cm-menu-input";
+      input.type = "text";
+      input.spellcheck = false;
+      input.autocomplete = "off";
+      input.setAttribute("aria-label", "Search");
+      const count = search.appendChild(document.createElement("span"));
+      count.className = "cm-menu-count";
+
+      input.addEventListener("focus", () => {
+        this.searchFocused = true;
+        input.select();
+      });
+      input.addEventListener("blur", () => (this.searchFocused = false));
+      input.addEventListener("input", () => {
+        this.view.dispatch({ effects: setMenuSearchEffect.of(input.value) });
+        startCompletion(this.view);
+      });
+      input.addEventListener("keydown", (e) => {
+        const view = this.view;
+        let handled = true;
+        if (e.key === "ArrowDown") moveCompletionSelection(true)(view);
+        else if (e.key === "ArrowUp") moveCompletionSelection(false)(view);
+        else if (e.key === "PageDown") moveCompletionSelection(true, "page")(view);
+        else if (e.key === "PageUp") moveCompletionSelection(false, "page")(view);
+        else if (e.key === "Enter" || e.key === "Tab") {
+          acceptCompletion(view);
+          view.focus();
+        } else if (e.key === "Escape") {
+          closeCompletion(view);
+          view.focus();
+        } else handled = false;
+        if (handled) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      });
+      return search;
     }
 
     sync() {
@@ -417,8 +593,10 @@ export const menuHeaderPlugin = ViewPlugin.fromClass(
       if (!header) {
         header = document.createElement("div");
         header.className = "cm-menu-header";
-        // Keep the focus (and the typing) in the editor
-        header.addEventListener("mousedown", (e) => e.preventDefault());
+        // Keep the focus (and the typing) in the editor, except for the search field
+        header.addEventListener("mousedown", (e) => {
+          if (!(e.target as HTMLElement).closest(".cm-menu-input")) e.preventDefault();
+        });
         header.addEventListener("click", (e) => {
           const arrow = (e.target as HTMLElement).closest("[data-scroll]") as HTMLElement | null;
           if (arrow) {
@@ -452,16 +630,13 @@ export const menuHeaderPlugin = ViewPlugin.fromClass(
 
       // Rebuilding the header would jump the chip row back to the start
       const previousScroll = header.querySelector(".cm-menu-chips")?.scrollLeft || 0;
-      header.innerHTML = "";
-      const search = header.appendChild(document.createElement("div"));
-      search.className = "cm-menu-search";
-      search.innerHTML = SEARCH_ICON;
-      const text = search.appendChild(document.createElement("span"));
-      text.className = state.query.trim() ? "cm-menu-query" : "cm-menu-placeholder";
-      text.textContent = state.query.trim() || PLACEHOLDERS[state.mode];
-      const count = search.appendChild(document.createElement("span"));
-      count.className = "cm-menu-count";
-      count.textContent = `${state.count}`;
+      // The search field stays (rebuilding it would drop the focus while typing); the rest is rebuilt
+      const search = (header.querySelector(":scope > .cm-menu-search") as HTMLElement | null) || this.buildSearch(header);
+      for (const child of Array.from(header.children)) if (child !== search) child.remove();
+      const input = search.querySelector(".cm-menu-input") as HTMLInputElement;
+      input.placeholder = PLACEHOLDERS[state.mode];
+      if (document.activeElement !== input) input.value = state.query.trim();
+      (search.querySelector(".cm-menu-count") as HTMLElement).textContent = `${state.count}`;
 
       if ((state.mode === "suggestion" || state.mode === "variable") && state.categories.length > 1) {
         const row = header.appendChild(document.createElement("div"));
@@ -503,7 +678,14 @@ export const menuHeaderPlugin = ViewPlugin.fromClass(
       } else if (state.mode !== "suggestion" && state.mode !== "variable") {
         const hint = header.appendChild(document.createElement("div"));
         hint.className = "cm-menu-hint";
-        hint.textContent = state.mode === "timezone" ? "Type to filter, Enter to pick" : "Preview uses the tag's time zone";
+        hint.textContent =
+          state.mode === "timezone"
+            ? "Type to filter, Enter to pick"
+            : state.mode === "object"
+              ? "Prints the whole group as JSON"
+              : state.mode === "helper"
+                ? "Helpers that give a value inside ( )"
+                : "Preview uses the tag's time zone";
       }
     }
 

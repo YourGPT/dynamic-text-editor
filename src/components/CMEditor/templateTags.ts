@@ -159,9 +159,70 @@ export function hasKnownRoot(value: string, roots: string[]): boolean {
 
 /** Helpers whose timezone/format values get a picker */
 export const DATE_HELPERS = ["date", "day"];
+/**
+ * The calls in a tag: the tag itself, then each ( … ) subexpression inside it as its own tag-like call
+ * (positions are absolute, content is the text between the brackets). An unclosed ( runs to the end.
+ */
+export function tagCalls(tag: TemplateTag): TemplateTag[] {
+  const calls: TemplateTag[] = [tag];
+  const code = blankStrings(tag.content);
+  const sub = (open: number, close: number, closed: boolean): TemplateTag => ({
+    from: tag.contentFrom + open,
+    to: tag.contentFrom + close + (closed ? 1 : 0),
+    contentFrom: tag.contentFrom + open + 1,
+    contentTo: tag.contentFrom + close,
+    triple: tag.triple,
+    closed: tag.closed && closed,
+    content: tag.content.slice(open + 1, close),
+  });
+  const stack: number[] = [];
+  for (let i = 0; i < code.length; i++) {
+    if (code[i] === "(") stack.push(i);
+    else if (code[i] === ")" && stack.length) calls.push(sub(stack.pop()!, i, true));
+  }
+  for (const open of stack) calls.push(sub(open, code.length, false));
+  return calls;
+}
+
+/** The smallest call (tag or ( … ) inside it) whose content holds pos */
+export function innermostCall(tag: TemplateTag, pos: number): TemplateTag {
+  let best = tag;
+  for (const call of tagCalls(tag)) {
+    if (pos >= call.contentFrom && pos <= call.contentTo && call.contentTo - call.contentFrom < best.contentTo - best.contentFrom) best = call;
+  }
+  return best;
+}
+
+/** The ( … ) subexpression the cursor is directly in (not the tag itself), if any */
+export function findSubexpressionAt(lineText: string, lineFrom: number, pos: number): TemplateTag | null {
+  for (const t of scanTags(lineText)) {
+    const tag = { ...t, from: t.from + lineFrom, to: t.to + lineFrom, contentFrom: t.contentFrom + lineFrom, contentTo: t.contentTo + lineFrom };
+    if (pos < tag.contentFrom || pos > tag.contentTo) continue;
+    const call = innermostCall(tag, pos);
+    return call === tag ? null : call;
+  }
+  return null;
+}
+
+/** Helpers whose value is a whole variable group (CONTACT, SESSION…), picked from a list */
+export const OBJECT_HELPERS = ["jsonStringify"];
+
+/** The value after an object helper, like CONTACT in {{{jsonStringify CONTACT}}}, when the cursor is on it */
+export function objectArgument(tag: TemplateTag): { valueFrom: number; valueTo: number; value: string } | null {
+  const head = tag.content.match(/^\s*~?\s*[A-Za-z_]\w*(\s+)/); // the helper name and the space after it
+  if (!head) return null;
+  const valueFrom = tag.contentFrom + head[0].length;
+  const value = (tag.content.slice(head[0].length).match(/^[^\s)~}]*/) || [""])[0];
+  return { valueFrom, valueTo: valueFrom + value.length, value };
+}
+
+function objectArgumentTarget(tag: TemplateTag, helper: string, pos: number): PickerTarget | null {
+  const arg = objectArgument(tag);
+  return arg && pos >= arg.valueFrom && pos <= arg.valueTo ? { kind: "object", helper, ...arg } : null;
+}
 
 export interface PickerTarget {
-  kind: "timezone" | "format";
+  kind: "timezone" | "format" | "object";
   helper: string;
   valueFrom: number;
   valueTo: number;
@@ -177,9 +238,12 @@ export interface PickerTarget {
 export function findPickerTarget(lineText: string, lineFrom: number, pos: number): PickerTarget | null {
   const tags = scanTags(lineText);
   for (const t of tags) {
-    const tag = { ...t, from: t.from + lineFrom, to: t.to + lineFrom, contentFrom: t.contentFrom + lineFrom, contentTo: t.contentTo + lineFrom };
-    if (pos < tag.contentFrom || pos > tag.contentTo) continue;
+    const whole = { ...t, from: t.from + lineFrom, to: t.to + lineFrom, contentFrom: t.contentFrom + lineFrom, contentTo: t.contentTo + lineFrom };
+    if (pos < whole.contentFrom || pos > whole.contentTo) continue;
+    // The innermost call around the cursor: the tag itself, or a ( … ) inside it like (day timezone='…')
+    const tag = innermostCall(whole, pos);
     const helper = tagHelperName(tag.content);
+    if (OBJECT_HELPERS.includes(helper)) return objectArgumentTarget(tag, helper, pos);
     if (!DATE_HELPERS.includes(helper)) return null;
     const args = tagArguments(tag);
     const tz = args.find((a) => a.name === "timezone")?.value;

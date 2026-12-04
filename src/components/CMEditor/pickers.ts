@@ -1,4 +1,5 @@
-// Data and helpers for the timezone and date-format pickers shown inside {{date …}} / {{day …}}.
+// Data and helpers for the pickers shown inside tags: time zone and date format in {{date …}} / {{day …}},
+// and the variable group in {{{jsonStringify …}}}.
 // The backend formats dates with moment-timezone, so formats use moment tokens.
 
 const FALLBACK_TIMEZONES = [
@@ -202,3 +203,45 @@ export function formatMomentPreview(format: string, now: Date, zone?: string): s
     literal !== undefined ? literal : (tokens[match] ?? match)
   );
 }
+
+export interface ObjectGroup {
+  name: string;
+  description: string;
+}
+
+/** Variable groups that hold a whole object, for {{{jsonStringify …}}} (CONFIG is left out: it can hold keys) */
+export const OBJECT_GROUPS: ObjectGroup[] = [
+  { name: "CONTACT", description: "The contact: name, email, phone, company, country, city, tags and custom fields" },
+  { name: "CONTACT_DATA", description: "Only the contact's custom fields" },
+  { name: "VISITOR", description: "The website visitor: name, country, region, language, browser, OS" },
+  { name: "VISITOR_DATA", description: "Only the visitor's custom data" },
+  { name: "SESSION", description: "This conversation: status, platform, device, country, language and its custom data" },
+  { name: "SESSION_DATA", description: "Only this conversation's custom data" },
+  { name: "FLOW", description: "Values saved by the flow in this conversation" },
+];
+
+export interface SubexpressionHelper {
+  name: string;
+  /** What to insert inside an empty ( ) */
+  snippet: string;
+  description: string;
+}
+
+/**
+ * Helpers that give a value inside a ( … ) subexpression, like {{#if (eq …)}} or {{#eq (day …) 'Sunday'}}.
+ * "and" is left out: on the server it is always true.
+ */
+export const SUBEXPRESSION_HELPERS: SubexpressionHelper[] = [
+  { name: "eq", snippet: "eq CONTACT.country 'India'", description: "True when the two values are exactly equal" },
+  { name: "gt", snippet: "gt CONTACT_DATA.score 50", description: "True when the first number is greater" },
+  { name: "lt", snippet: "lt CONTACT_DATA.age 18", description: "True when the first number is smaller" },
+  { name: "includes", snippet: "includes CONTACT.tags 'vip'", description: "True when a list or text contains the value" },
+  { name: "or", snippet: "or CONTACT.email CONTACT.phone", description: "True when either value is set or true" },
+  { name: "not", snippet: "not CONTACT.email", description: "True when the value is empty or false" },
+  { name: "day", snippet: "day timezone='Asia/Kolkata'", description: "Today's weekday, e.g. to compare with 'Sunday'" },
+  { name: "date", snippet: "date format='HH' timezone='Asia/Kolkata'", description: "The current date or time in a format, e.g. the hour" },
+  { name: "lowercase", snippet: "lowercase CONTACT.country", description: "The value in small letters, e.g. to compare without caring about case" },
+  { name: "uppercase", snippet: "uppercase CONTACT.country", description: "The value in capital letters" },
+  { name: "trim", snippet: "trim CONTACT.name", description: "The value without spaces at the start and end" },
+  { name: "concat", snippet: "concat CONTACT.name ' ' CONTACT.company", description: "The values joined together" },
+];

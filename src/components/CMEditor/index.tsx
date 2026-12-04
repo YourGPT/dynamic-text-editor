@@ -2,9 +2,10 @@ import { useEffect, useRef, useState, useMemo, memo, forwardRef, useImperativeHa
 import { styled } from "styled-components";
 import { EditorState, StateField, Transaction, Compartment } from "@codemirror/state";
 import { EditorView, Decoration, DecorationSet, keymap, WidgetType } from "@codemirror/view";
-import { autocompletion, startCompletion, completionKeymap } from "@codemirror/autocomplete";
-import { categoryField, createCompletionSource, EditorSuggestion, menuHeaderPlugin, openPickerOnClick, renderMenuOption, shouldOpenMenu } from "./completion";
+import { autocompletion, startCompletion, completionKeymap, completionStatus, closeCompletion } from "@codemirror/autocomplete";
+import { categoryField, createCompletionSource, EditorSuggestion, menuHeaderPlugin, menuSearchField, openPickerOnClick, renderMenuOption, shouldOpenMenu } from "./completion";
 import { buildTemplateConfig, templateConfigFacet, templateIssuesField } from "./validator";
+import { aiEditExtension, aiEditFacet, AIEditHandler, sendToChatFacet, SendToChatHandler } from "./aiEdit";
 import { syntaxHighlighting, HighlightStyle } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
@@ -14,17 +15,33 @@ const autocompleteCompartment = new Compartment();
 const eventHandlersCompartment = new Compartment();
 const changeListenerCompartment = new Compartment();
 const templateConfigCompartment = new Compartment();
+const aiEditCompartment = new Compartment();
+const sendToChatCompartment = new Compartment();
+
+// The menu's search box takes focus from the editor, so the built-in close-on-blur is off. Close it
+// here instead, once focus goes anywhere outside the editor and its menu (a click elsewhere, Tab)
+const closeMenuOnFocusOut = EditorView.domEventHandlers({
+  focusout(event, view) {
+    const next = event.relatedTarget as Node | null;
+    if (next && view.dom.contains(next)) return false;
+    if (completionStatus(view.state)) closeCompletion(view);
+    return false;
+  },
+});
 
 // The {{ dropdown: search header, categories, and the timezone / date-format pickers
 function menuAutocompletion(suggestions: EditorSuggestion[]) {
-  return autocompletion({
-    override: [createCompletionSource(suggestions)],
-    activateOnTyping: true,
-    closeOnBlur: false,
-    maxRenderedOptions: 500,
-    addToOptions: [{ render: renderMenuOption, position: 20 }],
-    icons: false,
-  });
+  return [
+    autocompletion({
+      override: [createCompletionSource(suggestions)],
+      activateOnTyping: true,
+      closeOnBlur: false,
+      maxRenderedOptions: 500,
+      addToOptions: [{ render: renderMenuOption, position: 20 }],
+      icons: false,
+    }),
+    closeMenuOnFocusOut,
+  ];
 }
 
 interface CMEditorProps {
@@ -40,7 +57,12 @@ interface CMEditorProps {
   wordBreak?: boolean; // Whether to allow word breaking
   maxCharCount?: number; // Maximum number of characters allowed
   onCharLimitExceed?: (attemptedValue: string, truncatedValue: string) => void; // New callback prop
+  onAIEdit?: AIEditHandler; // Turns on "Edit with AI" for selected text; returns the AI's rewrite
+  onSendToChat?: SendToChatHandler; // Adds a button that hands the selected text to the host app's chat (needs onAIEdit)
+  sendToChatLabel?: string; // Name of that chat on the buttons (default "Chat")
 }
+
+export type { AIEditHandler, AIEditRequest, AIEditMode, SendToChatHandler, SendToChatRequest } from "./aiEdit";
 
 export interface CMEditorRef {
   view: EditorView | null;
@@ -58,8 +80,8 @@ const highlightStyle = HighlightStyle.define([
   },
 ]);
 
-// RegExp for finding variables in {{...}} format
-const variableRegex = /\{\{([^}]*)\}\}/g;
+// RegExp for finding tags: {{{...}}} (unescaped output, e.g. jsonStringify) or {{...}}
+const variableRegex = /\{\{\{([^}]*)\}\}\}|\{\{([^}]*)\}\}/g;
 
 // Function to find all variables in text
 function findVariables(text: string) {
@@ -69,7 +91,7 @@ function findVariables(text: string) {
     variables.push({
       from: match.index,
       to: match.index + (match[0]?.length || 0),
-      text: match[1],
+      text: match[1] ?? match[2],
     });
   }
   return variables;
@@ -141,8 +163,15 @@ function placeholderExtension(placeholder: string) {
 
 // Convert to memoized component with explicit props comparison and forward ref
 export const CMEditor = memo(
-  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true }, ref) => {
+  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true, onAIEdit, onSendToChat, sendToChatLabel = "Chat" }, ref) => {
     const editorRef = useRef<HTMLDivElement>(null);
+    // Latest onAIEdit, so the editor always calls the current one without rebuilding
+    const aiEditRef = useRef(onAIEdit);
+    aiEditRef.current = onAIEdit;
+    const sendToChatRef = useRef(onSendToChat);
+    sendToChatRef.current = onSendToChat;
+    const sendToChatExtension = (on: boolean, label: string) =>
+      on ? sendToChatFacet.of({ handler: (request) => sendToChatRef.current?.(request), label }) : [];
     const viewRef = useRef<EditorView | null>(null);
     const initializedRef = useRef(false);
     const [isInitialized, setIsInitialized] = useState(false);
@@ -193,9 +222,13 @@ export const CMEditor = memo(
 
     // Handle clicks on the container to focus the editor
     const handleContainerClick = (e: React.MouseEvent) => {
-      if (viewRef.current && e.target === e.currentTarget) {
-        // Only handle clicks directly on the container (not on editor content)
-        viewRef.current.focus();
+      const view = viewRef.current;
+      if (view && e.target === e.currentTarget) {
+        // Only clicks directly on the container (the empty space around the text, e.g. below the last
+        // line): put the cursor at the nearest text, like a textarea. A plain "select" (not a pointer
+        // click) also clears any {{ }} block an earlier click picked for Ask AI
+        view.dispatch({ selection: { anchor: view.posAtCoords({ x: e.clientX, y: e.clientY }, false) }, userEvent: "select" });
+        view.focus();
       }
     };
 
@@ -381,12 +414,18 @@ export const CMEditor = memo(
         // Custom autocompletion in a compartment for easy reconfiguration
         autocompleteCompartment.of(menuAutocompletion(enhancedSuggestions)),
         categoryField,
+        menuSearchField,
         menuHeaderPlugin,
         openPickerOnClick,
 
         // Underlines for broken {{ }} tags, and clickable timezone / format values
         templateConfigCompartment.of(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate))),
         templateIssuesField,
+
+        // "Edit with AI" on selected text (only when the host passes onAIEdit)
+        aiEditCompartment.of(onAIEdit ? aiEditFacet.of((request, signal) => aiEditRef.current!(request, signal)) : []),
+        aiEditExtension,
+        sendToChatCompartment.of(sendToChatExtension(!!onSendToChat, sendToChatLabel)),
 
         // Update parent on changes - in a compartment so it can be reconfigured when onChange changes
         changeListenerCompartment.of(
@@ -702,6 +741,22 @@ export const CMEditor = memo(
       });
     }, [enhancedSuggestions, validate, isInitialized]); // Only when suggestions change
 
+    // Turn "Edit with AI" on or off when onAIEdit is added or removed
+    const hasAIEdit = !!onAIEdit;
+    useEffect(() => {
+      if (!viewRef.current || !isInitialized) return;
+      viewRef.current.dispatch({
+        effects: aiEditCompartment.reconfigure(hasAIEdit ? aiEditFacet.of((request, signal) => aiEditRef.current!(request, signal)) : []),
+      });
+    }, [hasAIEdit, isInitialized]);
+
+    // Show or hide the "send to chat" buttons when onSendToChat is added or removed
+    const hasSendToChat = !!onSendToChat;
+    useEffect(() => {
+      if (!viewRef.current || !isInitialized) return;
+      viewRef.current.dispatch({ effects: sendToChatCompartment.reconfigure(sendToChatExtension(hasSendToChat, sendToChatLabel)) });
+    }, [hasSendToChat, sendToChatLabel, isInitialized]);
+
     // Update content when value prop changes with safer selection handling
     useEffect(() => {
       if (!viewRef.current || !isInitialized) return;
@@ -711,17 +766,22 @@ export const CMEditor = memo(
         // Check if autocompletion is currently active
         const autocompleteActive = viewRef.current.dom.querySelector(".cm-tooltip-autocomplete") !== null;
 
-        // Calculate a safe cursor position to prevent RangeError
-        const safePos = Math.min(value?.length || 0, viewRef.current.state?.doc?.length || 0);
+        // Replace only the part that changed and put the cursor at its end, so a change made outside
+        // the editor (e.g. an AI suggestion applied to one sentence) stays in view
+        const next = value || "";
+        let start = 0;
+        const shorter = Math.min(currentValue.length, next.length);
+        while (start < shorter && currentValue.charCodeAt(start) === next.charCodeAt(start)) start++;
+        let endOld = currentValue.length;
+        let endNew = next.length;
+        while (endOld > start && endNew > start && currentValue.charCodeAt(endOld - 1) === next.charCodeAt(endNew - 1)) {
+          endOld--;
+          endNew--;
+        }
 
         viewRef.current.dispatch({
-          changes: {
-            from: 0,
-            to: viewRef.current.state?.doc?.length || 0,
-            insert: value || "",
-          },
-          // Use a safer selection
-          selection: { anchor: safePos },
+          changes: { from: start, to: endOld, insert: next.slice(start, endNew) },
+          selection: { anchor: endNew },
           scrollIntoView: true,
         });
 
@@ -810,7 +870,10 @@ export const CMEditor = memo(
       prevProps.wordBreak === nextProps.wordBreak &&
       JSON.stringify(prevProps.suggestions) === JSON.stringify(nextProps.suggestions) &&
       prevProps.maxCharCount === nextProps.maxCharCount &&
-      prevProps.validate === nextProps.validate
+      prevProps.validate === nextProps.validate &&
+      prevProps.onAIEdit === nextProps.onAIEdit &&
+      prevProps.onSendToChat === nextProps.onSendToChat &&
+      prevProps.sendToChatLabel === nextProps.sendToChatLabel
     );
   }
 );
@@ -1007,13 +1070,16 @@ const EditorContainer = styled.div`
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    width: 360px;
+    /* Follows the editor's text size (12px to 14px), so a small editor gets a smaller menu.
+       Sizes below are in em: at 14px they match the old pixel values */
+    font-size: clamp(12px, 1em, 14px);
+    width: 25.714em; /* 360px */
     max-width: calc(100vw - 24px);
     border-radius: 8px;
   }
 
   .cm-menu-header {
-    padding: 8px 8px 6px;
+    padding: 0.571em 0.571em 0.429em;
     border-bottom: 1px solid hsl(var(--border));
     background-color: hsl(var(--background));
   }
@@ -1021,16 +1087,35 @@ const EditorContainer = styled.div`
   .cm-menu-search {
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 8px;
+    gap: 0.462em;
+    padding: 0.385em 0.615em;
     border: 1px solid hsl(var(--border));
     border-radius: 6px;
-    font-size: 13px;
+    font-size: 0.929em;
     color: hsl(var(--foreground) / 0.5);
 
     svg {
       flex-shrink: 0;
     }
+  }
+
+  .cm-menu-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    padding: 0;
+    font: inherit;
+    color: hsl(var(--foreground));
+  }
+
+  .cm-menu-input::placeholder {
+    color: hsl(var(--foreground) / 0.5);
+  }
+
+  .cm-menu-search:focus-within {
+    border-color: hsl(var(--primary) / 0.6);
   }
 
   .cm-menu-query {
@@ -1049,15 +1134,15 @@ const EditorContainer = styled.div`
   }
 
   .cm-menu-count {
-    font-size: 11px;
-    padding: 0 6px;
+    font-size: 0.846em; /* inside the search row */
+    padding: 0 0.545em;
     border-radius: 9999px;
     background-color: hsl(var(--foreground) / 0.06);
   }
 
   .cm-menu-chips-row {
     position: relative;
-    margin-top: 6px;
+    margin-top: 0.429em;
   }
 
   .cm-menu-chips-arrow {
@@ -1065,11 +1150,11 @@ const EditorContainer = styled.div`
     top: 0;
     bottom: 0;
     z-index: 1;
-    width: 28px;
+    width: 1.556em;
     padding: 0;
     border: none;
     font: inherit;
-    font-size: 18px;
+    font-size: 1.286em;
     line-height: 1;
     color: hsl(var(--foreground) / 0.7);
     cursor: pointer;
@@ -1097,7 +1182,7 @@ const EditorContainer = styled.div`
 
   .cm-menu-chips {
     display: flex;
-    gap: 4px;
+    gap: 0.286em;
     overflow-x: auto;
     scrollbar-width: none;
 
@@ -1109,9 +1194,9 @@ const EditorContainer = styled.div`
   .cm-menu-chip {
     flex-shrink: 0;
     font: inherit;
-    font-size: 12px;
+    font-size: 0.857em;
     line-height: 1;
-    padding: 5px 8px;
+    padding: 0.417em 0.667em;
     border: 1px solid hsl(var(--border));
     border-radius: 9999px;
     background: transparent;
@@ -1130,29 +1215,32 @@ const EditorContainer = styled.div`
   }
 
   .cm-menu-hint {
-    margin-top: 4px;
-    font-size: 11px;
+    margin-top: 0.364em;
+    font-size: 0.786em;
     color: hsl(var(--foreground) / 0.5);
   }
 
   .cm-tooltip-autocomplete {
     & > ul {
       font-family: inherit;
-      max-height: 320px;
+      max-height: 22.857em; /* 320px */
       width: 100%;
       min-width: 0;
       overflow-y: auto;
-      padding: 4px 0;
+      padding: 0.286em 0;
       white-space: pre-wrap;
     }
 
-    & > ul > completion-section {
+    /* More specific than CodeMirror's own rule (opacity 0.7, 1px padding), which otherwise wins and
+       lets the rows scrolling under this sticky label show through it */
+    &.cm-tooltip.cm-tooltip > ul > completion-section {
       display: block;
       position: sticky;
       top: 0;
       z-index: 1;
-      padding: 6px 10px 4px;
-      font-size: 11px;
+      opacity: 1;
+      padding: 0.545em 0.909em 0.364em;
+      font-size: 0.786em;
       font-weight: 600;
       letter-spacing: 0.02em;
       text-transform: uppercase;
@@ -1162,7 +1250,7 @@ const EditorContainer = styled.div`
     }
 
     .cm-suggestion-meta {
-      font-size: 12px;
+      font-size: 0.857em;
       color: hsl(var(--foreground) / 0.55);
       white-space: nowrap;
       font-variant-numeric: tabular-nums;
@@ -1170,12 +1258,12 @@ const EditorContainer = styled.div`
 
     .cm-suggestion-format .cm-suggestion-meta {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 11px;
+      font-size: 0.786em;
     }
 
     .cm-suggestion-badge {
-      font-size: 11px;
-      padding: 1px 6px;
+      font-size: 0.786em;
+      padding: 1px 0.545em;
       border-radius: 4px;
       white-space: nowrap;
       color: hsl(var(--foreground) / 0.6);
@@ -1183,9 +1271,9 @@ const EditorContainer = styled.div`
     }
 
     .cm-suggestion-current-tag {
-      margin-left: 6px;
-      font-size: 10px;
-      padding: 1px 5px;
+      margin-left: 0.6em;
+      font-size: 0.714em;
+      padding: 1px 0.5em;
       border-radius: 4px;
       vertical-align: 1px;
       color: hsl(var(--primary));
@@ -1203,7 +1291,7 @@ const EditorContainer = styled.div`
     }
 
     .cm-suggestion-item {
-      padding: 8px 10px;
+      padding: 0.571em 0.714em;
       border-bottom: 1px solid #f0f0f0;
       display: flex;
       justify-content: space-between;
@@ -1221,17 +1309,17 @@ const EditorContainer = styled.div`
     }
 
     .cm-suggestion-right {
-      margin-left: 8px;
+      margin-left: 0.571em;
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 0.429em;
       flex-shrink: 0;
 
       a {
-        font-size: 12px;
+        font-size: 0.857em;
         color: hsl(var(--primary));
         text-decoration: none;
-        padding: 2px 6px;
+        padding: 2px 0.5em;
         border-radius: 4px;
         background-color: hsl(var(--primary) / 0.1);
 
@@ -1243,27 +1331,27 @@ const EditorContainer = styled.div`
 
     .cm-suggestion-label {
       color: hsl(var(--foreground) / 0.9);
-      font-size: 14px;
+      font-size: 1em;
       margin-bottom: 2px;
       font-weight: normal;
     }
 
     .cm-suggestion-description {
-      font-size: 12px;
+      font-size: 0.857em;
       color: hsl(var(--foreground) / 0.6);
       margin-bottom: 2px;
       white-space: pre-wrap;
     }
 
     .cm-suggestion-link {
-      font-size: 11px;
+      font-size: 0.786em;
       color: #1890ff;
       text-decoration: underline;
     }
 
     .cm-suggestion-info {
-      padding: 8px;
-      font-size: 13px;
+      padding: 0.571em;
+      font-size: 0.929em;
       line-height: 1.4;
 
       a {
@@ -1294,5 +1382,370 @@ const EditorContainer = styled.div`
   }
   && .cm-tooltip-autocomplete ul li[aria-selected] {
     background-color: hsl(var(--primary) / 0.1);
+  }
+
+  /* ── "Ask AI" (aiEdit.ts) ── */
+  --cm-ai: var(--color-ai, #6d28d9);
+
+  /* The panel element is the tooltip itself: lift the generic .cm-tooltip 300px cap, which
+     cut off the actions under a long suggestion with no way to scroll to them */
+  && .cm-tooltip.cm-ai-panel {
+    max-height: none;
+    overflow-x: hidden;
+    /* Only scrolls in a very small space, once the suggestion can't shrink any more */
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  /* The block is scrolled under something else on the page (a sticky header): hide the box, keep its state */
+  && .cm-tooltip.cm-ai-covered {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* The text the panel is editing */
+  .cm-ai-target {
+    background: color-mix(in srgb, var(--cm-ai) 14%, transparent);
+    border-radius: 2px;
+  }
+
+  /* The {{ }} block the toolbar will act on after a click */
+  .cm-editor.cm-focused .cm-ai-click-target {
+    background: color-mix(in srgb, var(--cm-ai) 7%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--cm-ai) 25%, transparent);
+    border-radius: 3px;
+  }
+
+  /* Toolbar under selected text */
+  .cm-editor:not(.cm-focused) .cm-ai-toolbar {
+    display: none;
+  }
+  .cm-ai-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-top: 6px;
+    padding: 3px;
+    border-radius: 10px;
+    /* Follows the editor's text size (12px to 14px), like the {{ menu; em sizes below match the old pixels at 14px */
+    font-size: clamp(12px, 1em, 14px);
+    border: 1px solid hsl(var(--border));
+    background: hsl(var(--background));
+    box-shadow: 0 8px 24px -8px rgba(15, 23, 42, 0.25), 0 2px 4px rgba(15, 23, 42, 0.06);
+    animation: cm-ai-pop 120ms ease-out;
+  }
+  /* Above a clicked block: lift it off the text (the editor sets "top", so a negative margin moves it) */
+  .cm-ai-toolbar.is-above {
+    margin-top: -6px;
+  }
+  .cm-ai-toolbar button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4em;
+    height: 2.24em;
+    padding: 0 0.72em;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    font: inherit;
+    font-size: 0.893em;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 120ms, color 120ms;
+  }
+  .cm-ai-toolbar-ask {
+    color: var(--cm-ai);
+    font-weight: 600 !important;
+  }
+  .cm-ai-toolbar-ask:hover {
+    background: color-mix(in srgb, var(--cm-ai) 10%, transparent);
+  }
+  .cm-ai-toolbar-btn {
+    color: hsl(var(--foreground) / 0.7);
+  }
+  .cm-ai-toolbar-btn svg {
+    opacity: 0.75;
+  }
+  .cm-ai-toolbar-btn:hover {
+    background: hsl(var(--foreground) / 0.06);
+    color: hsl(var(--foreground));
+  }
+  .cm-ai-toolbar-btn.is-danger {
+    color: hsl(0 72% 45%);
+  }
+  .cm-ai-toolbar-btn.is-danger:hover {
+    background: hsl(0 72% 50% / 0.08);
+  }
+  .cm-ai-toolbar-divider {
+    width: 1px;
+    height: 1.143em;
+    margin: 0 3px;
+    background: hsl(var(--border));
+  }
+
+  /* Panel */
+  .cm-ai-panel {
+    width: 33.846em; /* 440px */
+    max-width: calc(100vw - 32px);
+    margin-top: 6px;
+    border-radius: 12px;
+    border: 1px solid hsl(var(--border));
+    background: hsl(var(--background));
+    box-shadow: 0 16px 40px -12px rgba(15, 23, 42, 0.3), 0 2px 6px rgba(15, 23, 42, 0.06);
+    color: hsl(var(--foreground));
+    /* 13px next to a 14px editor, scaled down with smaller editors (like the {{ menu); em sizes in the panel are relative to this */
+    font-size: clamp(11.143px, 0.929em, 13px);
+    overflow: hidden;
+    cursor: default;
+    animation: cm-ai-pop 140ms ease-out;
+    /* When there isn't room for the whole panel CodeMirror sets a height on it:
+       the suggestion scrolls and the input and actions stay visible */
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+  }
+  /* Flipped above the text when there's more room there: keep the gap on that side */
+  .cm-ai-panel.cm-tooltip-above {
+    margin-top: -6px;
+  }
+  .cm-ai-panel > * {
+    flex-shrink: 0;
+  }
+  /* Only the suggestion shrinks, and only its text scrolls (header and note stay) */
+  .cm-ai-panel > .cm-ai-result {
+    flex-shrink: 1;
+    min-height: 4.923em;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .cm-ai-result > .cm-ai-preview,
+  .cm-ai-result > .cm-ai-explanation {
+    flex-shrink: 1;
+    min-height: 1.55em;
+    overscroll-behavior: contain;
+  }
+  .cm-ai-result > :not(.cm-ai-preview):not(.cm-ai-explanation) {
+    flex-shrink: 0;
+  }
+  @keyframes cm-ai-pop {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  /* Suggestion / explanation card */
+  .cm-ai-result:empty {
+    display: none;
+  }
+  .cm-ai-result {
+    padding: 0.923em 1.077em;
+    border-bottom: 1px solid hsl(var(--border));
+    background: color-mix(in srgb, var(--cm-ai) 3%, transparent);
+  }
+  .cm-ai-result-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.615em;
+  }
+  .cm-ai-result-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.435em;
+    font-size: 0.885em;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--cm-ai);
+  }
+  .cm-ai-badge {
+    font-size: 0.846em;
+    font-weight: 500;
+    padding: 2px 0.727em;
+    border-radius: 999px;
+  }
+  .cm-ai-badge.is-ok {
+    color: hsl(142 64% 30%);
+    background: hsl(142 64% 40% / 0.12);
+  }
+  .cm-ai-badge.is-danger {
+    color: hsl(0 72% 42%);
+    background: hsl(0 72% 50% / 0.1);
+  }
+  .cm-ai-preview,
+  .cm-ai-explanation {
+    max-height: 15.385em;
+    overflow-y: auto;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .cm-ai-preview-tag {
+    color: hsl(var(--primary));
+    background: hsl(var(--primary) / 0.1);
+    border-radius: 4px;
+    padding: 0 2px;
+  }
+  .cm-ai-result-note {
+    margin-top: 0.667em;
+    font-size: 0.923em;
+    color: hsl(0 72% 42%);
+  }
+
+  /* Input row */
+  .cm-ai-input-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.615em;
+    padding: 0.769em 0.769em 0.769em 1.077em;
+  }
+  .cm-ai-input-row > svg {
+    flex-shrink: 0;
+    margin-top: 0.538em;
+    color: var(--cm-ai);
+  }
+  .cm-ai-input {
+    flex: 1;
+    box-sizing: border-box;
+    min-height: 2.222em;
+    padding: 0.444em 0;
+    border: none;
+    outline: none;
+    resize: none;
+    background: transparent;
+    color: hsl(var(--foreground));
+    font: inherit;
+    font-size: 1.038em;
+    line-height: 1.4;
+  }
+  .cm-ai-input {
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .cm-ai-input::placeholder {
+    color: hsl(var(--foreground) / 0.4);
+  }
+  .cm-ai-send {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.308em;
+    height: 2.308em;
+    border: none;
+    border-radius: 8px;
+    font: inherit;
+    background: var(--cm-ai);
+    color: #fff;
+    cursor: pointer;
+    transition: opacity 120ms;
+  }
+  .cm-ai-send:disabled {
+    opacity: 0.3;
+    cursor: default;
+  }
+  .cm-ai-panel.is-busy .cm-ai-input-row {
+    opacity: 0.6;
+  }
+
+  /* "AI is writing…" */
+  .cm-ai-status:empty {
+    display: none;
+  }
+  .cm-ai-status {
+    display: flex;
+    align-items: center;
+    gap: 0.64em;
+    padding: 0.64em 1.12em 0.96em;
+    font-size: 0.962em;
+    color: var(--cm-ai);
+  }
+  .cm-ai-dots {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--cm-ai);
+    box-shadow: 10px 0 0 color-mix(in srgb, var(--cm-ai) 60%, transparent), 20px 0 0 color-mix(in srgb, var(--cm-ai) 30%, transparent);
+    margin-right: 20px;
+    animation: cm-ai-pulse 900ms ease-in-out infinite;
+  }
+  @keyframes cm-ai-pulse {
+    50% {
+      opacity: 0.35;
+    }
+  }
+  .cm-ai-stop {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.333em;
+    margin-left: auto;
+    padding: 0.25em 0.667em;
+    border: 1px solid hsl(var(--border));
+    border-radius: 6px;
+    background: hsl(var(--background));
+    color: hsl(var(--foreground) / 0.7);
+    font: inherit;
+    font-size: 0.96em;
+    cursor: pointer;
+  }
+
+  /* Action list */
+  .cm-ai-menu:empty {
+    display: none;
+  }
+  .cm-ai-menu {
+    padding: 0.308em;
+    border-top: 1px solid hsl(var(--border));
+  }
+  .cm-ai-menu-heading {
+    padding: 0.545em 0.909em 0.364em;
+    font-size: 0.846em;
+    font-weight: 600;
+    color: hsl(var(--foreground) / 0.45);
+  }
+  .cm-ai-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 0.769em;
+    width: 100%;
+    padding: 0.538em 0.769em;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: hsl(var(--foreground) / 0.85);
+    font: inherit;
+    font-size: 1em;
+    text-align: left;
+    cursor: pointer;
+  }
+  .cm-ai-menu-item svg {
+    flex-shrink: 0;
+    color: hsl(var(--foreground) / 0.5);
+  }
+  .cm-ai-menu-item.is-active {
+    background: hsl(var(--foreground) / 0.06);
+    color: hsl(var(--foreground));
+  }
+  .cm-ai-menu-item.is-primary svg {
+    color: var(--cm-ai);
+  }
+  .cm-ai-menu-item.is-primary .cm-ai-menu-label {
+    font-weight: 600;
+  }
+  .cm-ai-menu-item.is-danger,
+  .cm-ai-menu-item.is-danger svg {
+    color: hsl(0 72% 45%);
+  }
+  .cm-ai-menu-label {
+    flex: 1;
+  }
+  .cm-ai-menu-hint {
+    font-size: 0.846em;
+    color: hsl(var(--foreground) / 0.4);
   }
 `;

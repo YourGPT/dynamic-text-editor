@@ -4,7 +4,7 @@
 
 import { EditorState, Facet, Prec, StateField } from "@codemirror/state";
 import { Decoration, DecorationSet, EditorView } from "@codemirror/view";
-import { blankStrings, DATE_HELPERS, hasKnownRoot, scanTags, tagArguments, tagHelperName, tagNamedArguments, tagPositionalArguments, tagVariables, TemplateTag } from "./templateTags";
+import { blankStrings, DATE_HELPERS, hasKnownRoot, innermostCall, OBJECT_HELPERS, objectArgument, scanTags, tagArguments, tagCalls, tagHelperName, tagNamedArguments, tagPositionalArguments, tagVariables, TemplateTag } from "./templateTags";
 import { formatMomentPreview, isKnownTimezone } from "./pickers";
 
 export interface TemplateIssue {
@@ -96,6 +96,32 @@ export function editDistance(a: string, b: string): number {
     }
   }
   return row[b.length];
+}
+
+/**
+ * A tag's own arguments: quoted text and ( … ) sub-expressions blanked out, so
+ * {{#eq (day timezone='Asia/Kolkata') 'Sunday'}} doesn't count day's timezone= as eq's
+ */
+function outerArguments(code: string): string {
+  let out = "";
+  let depth = 0;
+  let quote: string | null = null;
+  for (const ch of code) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      out += " ";
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += " ";
+    } else if (ch === "(") {
+      depth++;
+      out += " ";
+    } else if (ch === ")") {
+      depth = Math.max(0, depth - 1);
+      out += " ";
+    } else out += depth ? " " : ch;
+  }
+  return out;
 }
 
 /** The closest known name, if it's only a small typo away */
@@ -365,7 +391,7 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
 
     // name='value' arguments on a helper that only reads plain values in order
     const helperExample = config.positionalHelpers[name];
-    if (helperExample !== undefined && /[A-Za-z_]\w*\s*=/.test(code)) {
+    if (helperExample !== undefined && /[A-Za-z_]\w*\s*=/.test(outerArguments(code))) {
       add("error", `${name} doesn't read name='value' arguments, so it gets nothing.${helperExample ? ` Use plain values in order, like ${helperExample}` : " Pick it again from the {{ list to get the right form."}`);
     }
 
@@ -442,6 +468,7 @@ const PICKER_TITLES: Record<string, string> = {
   timezone: "Click to pick a time zone",
   format: "Click to pick a date format",
   variable: "Click to change the variable",
+  object: "Prints this group as JSON. Click to pick another",
 };
 const pickerMark = (kind: string, title = PICKER_TITLES[kind]) => Decoration.mark({ class: "cm-picker-value", attributes: { title } });
 
@@ -456,16 +483,26 @@ function buildDecorations(state: EditorState): { issues: TemplateIssue[]; decora
     for (const v of tagVariables(tag)) {
       if (hasKnownRoot(v.value, config.variableRoots)) ranges.push(pickerMark("variable").range(v.from, v.to));
     }
-    if (!DATE_HELPERS.includes(tagHelperName(tag.content))) continue;
-    const args = tagArguments(tag);
-    const tz = args.find((a) => a.name === "timezone")?.value;
-    for (const arg of args) {
-      if (arg.valueTo <= arg.valueFrom) continue;
-      if (arg.name === "timezone") ranges.push(pickerMark("timezone").range(arg.valueFrom, arg.valueTo));
-      if (arg.name === "format" && tagHelperName(tag.content) === "date") {
-        // Hover shows what the format prints right now
-        const preview = formatMomentPreview(arg.value, new Date(), tz && isKnownTimezone(tz) ? tz : undefined);
-        ranges.push(pickerMark("format", `Prints "${preview}". Click to pick a date format`).range(arg.valueFrom, arg.valueTo));
+    // The tag itself and each ( … ) inside it, like {{#eq (day timezone='…') 'Sunday'}}
+    for (const call of tagCalls(tag)) {
+      const helper = tagHelperName(call.content);
+      if (OBJECT_HELPERS.includes(helper)) {
+        const arg = objectArgument(call);
+        if (arg && arg.value) ranges.push(pickerMark("object").range(arg.valueFrom, arg.valueTo));
+        continue;
+      }
+      if (!DATE_HELPERS.includes(helper)) continue;
+      // Only this call's own values (not those of a ( … ) nested inside it)
+      const args = tagArguments(call).filter((a) => innermostCall(call, a.valueFrom) === call);
+      const tz = args.find((a) => a.name === "timezone")?.value;
+      for (const arg of args) {
+        if (arg.valueTo <= arg.valueFrom) continue;
+        if (arg.name === "timezone") ranges.push(pickerMark("timezone").range(arg.valueFrom, arg.valueTo));
+        if (arg.name === "format" && helper === "date") {
+          // Hover shows what the format prints right now
+          const preview = formatMomentPreview(arg.value, new Date(), tz && isKnownTimezone(tz) ? tz : undefined);
+          ranges.push(pickerMark("format", `Prints "${preview}". Click to pick a date format`).range(arg.valueFrom, arg.valueTo));
+        }
       }
     }
   }
