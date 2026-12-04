@@ -4,7 +4,7 @@
 
 import { EditorState, Facet, Prec, StateField } from "@codemirror/state";
 import { Decoration, DecorationSet, EditorView } from "@codemirror/view";
-import { blankStrings, hasKnownRoot, innermostCall, objectArgument, PickerRules, scanTags, takesFormat, tagArguments, tagCalls, tagHelperName, tagNamedArguments, tagPositionalArguments, tagVariables, TemplateTag } from "./templateTags";
+import { blankStrings, hasKnownRoot, innermostCall, objectArgument, ownValue, PickerRules, scanTags, takesFormat, tagArguments, tagCalls, tagHelperName, tagNamedArguments, tagPositionalArguments, tagVariables, TemplateTag } from "./templateTags";
 import { formatMomentPreview, isKnownTimezone, ObjectGroup, SubexpressionHelper } from "./pickers";
 
 export interface TemplateIssue {
@@ -92,7 +92,7 @@ export function buildTemplateConfig(suggestions: Array<{ value: string; type?: s
   const knownVariables: string[] = [];
   const openRoots = new Set(rules.openGroups || []);
   const namedOptionHelpers = rules.namedOptionHelpers || {};
-  const isNamedOnly = (name: string) => name in namedOptionHelpers;
+  const isNamedOnly = (name: string) => ownValue(namedOptionHelpers, name) !== undefined;
   const knownHelpers = new Set([...BUILTIN_HELPERS, ...(rules.helpers || []), ...Object.keys(namedOptionHelpers)]);
   for (const s of suggestions) {
     const value = (s.value || "").trim();
@@ -122,7 +122,7 @@ export function buildTemplateConfig(suggestions: Array<{ value: string; type?: s
       const subRe = /\(([A-Za-z_]\w*)\s/g;
       let sub: RegExpExecArray | null;
       while ((sub = subRe.exec(inner)) !== null) {
-        if (!(sub[1] in positionalHelpers) && !isNamedOnly(sub[1])) positionalHelpers[sub[1]] = "";
+        if (ownValue(positionalHelpers, sub[1]) === undefined && !isNamedOnly(sub[1])) positionalHelpers[sub[1]] = "";
       }
     }
   }
@@ -444,13 +444,13 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
     }
 
     // name='value' arguments on a helper that only reads plain values in order
-    const helperExample = config.positionalHelpers[name];
+    const helperExample = ownValue(config.positionalHelpers, name);
     if (helperExample !== undefined && /[A-Za-z_]\w*\s*=/.test(outerArguments(code))) {
       add("error", `${name} doesn't read name='value' arguments, so it gets nothing.${helperExample ? ` Use plain values in order, like ${helperExample}` : " Pick it again from the {{ list to get the right form."}`);
     }
 
     // Helpers that read only name='value' options (and date helpers): misspelled or unquoted options are silently ignored
-    const options: string[] | undefined = config.namedOptionHelpers[name];
+    const options = ownValue(config.namedOptionHelpers, name);
     const isDateHelper = config.dateHelpers.includes(name);
     const defaultFormat = config.defaultDateFormat ? `the default format (${formatMomentPreview(config.defaultDateFormat, now)})` : "the default format";
     if (options || isDateHelper) {

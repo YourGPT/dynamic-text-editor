@@ -544,7 +544,7 @@ export const menuHeaderPlugin = ViewPlugin.fromClass(
     searchFocused = false;
 
     /** The search field: a real input, so the list can be searched without touching the text */
-    private buildSearch(header: HTMLElement): HTMLElement {
+    buildSearch(header: HTMLElement): HTMLElement {
       const search = header.appendChild(document.createElement("div"));
       search.className = "cm-menu-search";
       search.innerHTML = SEARCH_ICON;

@@ -167,9 +167,14 @@ export interface PickerRules {
   namedOptionHelpers: Record<string, string[]>;
 }
 
+/** A record's own value for a helper name, so names like "constructor" or "toString" don't hit Object.prototype */
+export function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
 /** True when a date helper reads format='…' (assumed when its options aren't listed) */
 export function takesFormat(rules: PickerRules, helper: string): boolean {
-  const options = rules.namedOptionHelpers[helper];
+  const options = ownValue(rules.namedOptionHelpers, helper);
   return !options || options.includes("format");
 }
 
