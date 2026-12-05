@@ -1,23 +1,153 @@
 import { useEffect, useRef, useState, useMemo, memo, forwardRef, useImperativeHandle } from "react";
-import { createRoot } from "react-dom/client";
 import { styled } from "styled-components";
-import { EditorState, StateField, Transaction, Compartment } from "@codemirror/state";
-import { EditorView, Decoration, DecorationSet, keymap, WidgetType } from "@codemirror/view";
-import { autocompletion, CompletionContext, startCompletion, completionKeymap } from "@codemirror/autocomplete";
+import { Annotation, EditorSelection, EditorState, Prec, StateField, Transaction, TransactionSpec, Compartment } from "@codemirror/state";
+import { EditorView, Decoration, DecorationSet, keymap, ViewPlugin, WidgetType } from "@codemirror/view";
+import { autocompletion, startCompletion, completionKeymap, completionStatus, closeCompletion } from "@codemirror/autocomplete";
+import { categoryField, createCompletionSource, EditorSuggestion, menuHeaderPlugin, menuSearchField, openPickerOnClick, renderMenuOption, shouldOpenMenu } from "./completion";
+import { buildTemplateConfig, templateConfigFacet, templateIssuesField, TemplateRules } from "./validator";
+import { aiEditExtension, aiEditFacet, AIEditHandler, sendToChatFacet, SendToChatHandler } from "./aiEdit";
 import { syntaxHighlighting, HighlightStyle } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 
 // Define compartments for reconfigurable extensions
 const autocompleteCompartment = new Compartment();
-const eventHandlersCompartment = new Compartment();
+const placeholderCompartment = new Compartment();
+const lineWrapCompartment = new Compartment();
 const changeListenerCompartment = new Compartment();
+const templateConfigCompartment = new Compartment();
+const aiEditCompartment = new Compartment();
+const sendToChatCompartment = new Compartment();
+const historyCompartment = new Compartment();
+
+// Focus can move from the text into the editor's own popups (the {{ menu's search box, the Ask AI panel),
+// which are outside the text area, so a blur of the text doesn't mean the user left. This calls onLeave
+// once focus has settled outside the editor and all its popups (a click elsewhere, Tab, another window).
+// It listens on the whole editor: CodeMirror's own event handlers only see events from the text area.
+function focusLeaveWatcher(onLeave: (view: EditorView) => void, leaveOnDestroy = false) {
+  return ViewPlugin.fromClass(
+    class {
+      private destroyed = false;
+      private pending = false;
+      // A removed element sends no focusout, so this stays true when the editor is removed while focused
+      private hasFocus: boolean;
+      constructor(private view: EditorView) {
+        this.hasFocus = view.dom.contains(document.activeElement);
+        view.dom.addEventListener("focusin", this.onFocusIn);
+        view.dom.addEventListener("focusout", this.onFocusOut);
+      }
+      private onFocusIn = () => {
+        this.hasFocus = true;
+      };
+      private onFocusOut = (event: FocusEvent) => {
+        const next = event.relatedTarget as Node | null;
+        if (next && this.view.dom.contains(next)) return;
+        this.pending = true;
+        // After the focus change is done (a click focuses its target after mousedown)
+        setTimeout(() => {
+          if (this.destroyed || !this.pending) return;
+          this.pending = false;
+          if (!document.hasFocus() || !this.view.dom.contains(document.activeElement)) {
+            this.hasFocus = false;
+            onLeave(this.view);
+          }
+        });
+      };
+      destroy() {
+        this.destroyed = true;
+        this.view.dom.removeEventListener("focusin", this.onFocusIn);
+        this.view.dom.removeEventListener("focusout", this.onFocusOut);
+        // Removed while focused (e.g. a dialog closed with the cursor in it), or before the check above ran:
+        // the user did leave, so say it once
+        if (leaveOnDestroy && (this.pending || this.hasFocus)) onLeave(this.view);
+      }
+    }
+  );
+}
+
+// Marks a change that comes from the value prop, so the character limit and single-line rules (which are
+// for what the user types, pastes or asks the AI for) leave it as it is
+const externalValue = Annotation.define<boolean>();
+
+/**
+ * Applies the character limit and single-line rule to a change: line breaks become spaces in a single-line
+ * editor, and text that would go over the limit is cut to fit (selected text being replaced counts as room).
+ * Returns the transaction unchanged when it's fine.
+ */
+function limitTransaction(tr: Transaction, max: number | undefined, singleLine: boolean, onExceed: (attempted: string, kept: string) => void): Transaction | TransactionSpec {
+  if (!tr.docChanged || tr.annotation(externalValue)) return tr;
+  const specs: Array<{ from: number; to: number; insert: string }> = [];
+  tr.changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => specs.push({ from: fromA, to: toA, insert: inserted.toString() }));
+  let flattened = false;
+  if (singleLine) {
+    for (const spec of specs) {
+      if (!spec.insert.includes("\n")) continue;
+      spec.insert = spec.insert.replace(/\n/g, " "); // same length, so the selection still fits
+      flattened = true;
+    }
+  }
+  const oldLength = tr.startState.doc.length;
+  const deleted = specs.reduce((n, spec) => n + spec.to - spec.from, 0);
+  const inserted = specs.reduce((n, spec) => n + spec.insert.length, 0);
+  const newLength = oldLength - deleted + inserted;
+  // Over the limit and growing: cut what's inserted. Text already over the limit (from the value prop) can
+  // still be edited, as long as it doesn't grow
+  const tooLong = max !== undefined && newLength > max && newLength > oldLength;
+  if (!tooLong && !flattened) return tr;
+  if (!tooLong) return { changes: specs, selection: tr.selection, effects: tr.effects, scrollIntoView: tr.scrollIntoView, annotations: userEventOf(tr) };
+
+  let room = Math.max(max! - (oldLength - deleted), deleted);
+  for (const spec of specs) {
+    let keep = spec.insert.slice(0, room);
+    if (/[\uD800-\uDBFF]$/.test(keep)) keep = keep.slice(0, -1); // don't split an emoji
+    spec.insert = keep;
+    room -= keep.length;
+  }
+  const changes = tr.startState.changes(specs);
+  const last = specs[specs.length - 1];
+  const kept = changes.apply(tr.startState.doc).toString();
+  const attempted = tr.newDoc.toString();
+  setTimeout(() => onExceed(attempted, kept));
+  return { changes, selection: EditorSelection.cursor(changes.mapPos(last.to, 1)), effects: tr.effects, scrollIntoView: true, annotations: userEventOf(tr) };
+}
+
+function userEventOf(tr: Transaction) {
+  const event = tr.annotation(Transaction.userEvent);
+  return event ? [Transaction.userEvent.of(event)] : [];
+}
+
+// The menu's search box takes focus from the editor, so the built-in close-on-blur is off. Close it
+// here instead, once focus is outside the editor and its menu
+const closeMenuOnFocusOut = focusLeaveWatcher((view) => {
+  if (completionStatus(view.state)) closeCompletion(view);
+});
+
+// The {{ dropdown: search header, categories, and the timezone / date-format pickers
+function menuAutocompletion(suggestions: EditorSuggestion[]) {
+  return [
+    autocompletion({
+      override: [createCompletionSource(suggestions)],
+      activateOnTyping: true,
+      closeOnBlur: false,
+      maxRenderedOptions: 500,
+      addToOptions: [{ render: renderMenuOption, position: 20 }],
+      icons: false,
+    }),
+    closeMenuOnFocusOut,
+  ];
+}
 
 interface CMEditorProps {
+  /**
+   * The text. A value that isn't one the editor sent through onChange replaces the text and starts a
+   * fresh undo history. For host edits that should stay undoable, use the ref's insertTextAtCursor or
+   * transformSelection; a host that rewrites the text in onChange clears undo each time it does.
+   */
   value: string;
   onChange: (value: string) => void;
-  suggestions: Array<{ value: string; label?: string; description?: string; link?: string }>;
+  suggestions: EditorSuggestion[];
   placeholder?: string;
+  validate?: boolean; // Underline broken {{ }} tags (default true)
   className?: string;
   onBlur?: (event: { target: { value: string } }) => void;
   onKeyDown?: (event: KeyboardEvent) => void;
@@ -25,7 +155,15 @@ interface CMEditorProps {
   wordBreak?: boolean; // Whether to allow word breaking
   maxCharCount?: number; // Maximum number of characters allowed
   onCharLimitExceed?: (attemptedValue: string, truncatedValue: string) => void; // New callback prop
+  onAIEdit?: AIEditHandler; // Turns on "Edit with AI" for selected text; returns the AI's rewrite
+  onSendToChat?: SendToChatHandler; // Adds a button that hands the selected text to the host app's chat (needs onAIEdit)
+  sendToChatLabel?: string; // Name of that chat on the buttons (default "Chat")
+  templateRules?: TemplateRules; // The helpers your template engine registers, for the checks and pickers (default: plain Handlebars)
 }
+
+export type { AIEditHandler, AIEditRequest, AIEditMode, SendToChatHandler, SendToChatRequest } from "./aiEdit";
+export type { TemplateRules } from "./validator";
+export type { ObjectGroup, SubexpressionHelper } from "./pickers";
 
 export interface CMEditorRef {
   view: EditorView | null;
@@ -43,8 +181,8 @@ const highlightStyle = HighlightStyle.define([
   },
 ]);
 
-// RegExp for finding variables in {{...}} format
-const variableRegex = /\{\{([^}]*)\}\}/g;
+// RegExp for finding tags: {{{...}}} (unescaped output) or {{...}}
+const variableRegex = /\{\{\{([^}]*)\}\}\}|\{\{([^}]*)\}\}/g;
 
 // Function to find all variables in text
 function findVariables(text: string) {
@@ -54,7 +192,7 @@ function findVariables(text: string) {
     variables.push({
       from: match.index,
       to: match.index + (match[0]?.length || 0),
-      text: match[1],
+      text: match[1] ?? match[2],
     });
   }
   return variables;
@@ -89,205 +227,12 @@ const variableField = StateField.define<DecorationSet>({
   },
 });
 
-// React component for suggestion item
-const SuggestionItem = ({ label, detail, link }: { label: string; detail?: string; link?: string }) => {
-  const handleLinkClick = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (link) {
-      // Open link in new tab
-      window.open(link, "_blank", "noopener,noreferrer");
-    }
-  };
-
-  return (
-    <div className="cm-suggestion-item">
-      <div className="cm-suggestion-left">
-        <div className="cm-suggestion-label">{label}</div>
-        {detail && <div className="cm-suggestion-description">{detail}</div>}
-      </div>
-      {link && (
-        <div className="cm-suggestion-right">
-          <a
-            href={link}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={handleLinkClick}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            }}
-          >
-            Docs
-          </a>
-        </div>
-      )}
-    </div>
-  );
-};
-
-// React component for suggestion tooltip (hover)
-// const SuggestionInfo = ({ label, detail, link }: { label: string; detail?: string; link?: string }) => {
-//   return (
-//     <div className="cm-suggestion-info">
-//       <div className="cm-suggestion-info-label">{label}</div>
-//       {detail && <div>{detail}</div>}
-//       {link && (
-//         <div>
-//           <a href={link} target="_blank" rel="noopener noreferrer">
-//             {link}
-//           </a>
-//         </div>
-//       )}
-//     </div>
-//   );
-// };
-
-// Create a completion source for variables
-function variableCompletionSource(context: CompletionContext, suggestions: Array<{ value: string; label?: string; description?: string; link?: string }>) {
-  // First try to match a cursor position inside an existing {{}} pattern
-  const line = context.state.doc.lineAt(context.pos);
-  const lineText = line.text;
-  const cursorPosInLine = context.pos - line.from;
-
-  // Look for {{ before the cursor and }} after the cursor on the current line
-  let varStartIndex = -1;
-  let varEndIndex = -1;
-
-  // Find the closest {{ before the cursor
-  for (let i = cursorPosInLine - 1; i >= 0; i--) {
-    if (lineText.substring(i, i + 2) === "{{") {
-      varStartIndex = i;
-      break;
-    }
-  }
-
-  // Find the closest }} after the cursor
-  if (varStartIndex >= 0) {
-    for (let i = cursorPosInLine; i < lineText?.length - 1; i++) {
-      if (lineText.substring(i, i + 2) === "}}") {
-        varEndIndex = i;
-        break;
-      }
-    }
-  }
-
-  // If we found {{ before and }} after, we're inside a variable
-  if (varStartIndex >= 0 && varEndIndex >= 0) {
-    // We're inside a {{}} pattern, show suggestions and replace only the content
-    const from = line.from + varStartIndex + 2; // Position after {{
-    const to = line.from + varEndIndex; // Position before }}
-
-    return {
-      from,
-      to,
-      options: suggestions.map((s) => ({
-        label: s.label || s.value,
-        detail: s.description || "",
-        apply: s.value, // Just replace what's between {{ and }}
-        boost: 1,
-        // Store source object for use in the renderer
-        source: {
-          value: s.value,
-          label: s.label || s.value,
-          description: s.description || "",
-          link: s.link,
-        },
-      })),
-    };
-  }
-
-  // Fall back to the original pattern-matching logic
-  const word = context.matchBefore(/\{\{([^}]*)$/);
-  if (!word) return null;
-
-  // Show suggestions for any text after {{ (including empty)
-  return {
-    from: word.from + 2, // Position after '{{'
-    options: suggestions.map((s) => ({
-      label: s.value,
-      detail: s.description || "",
-      apply: `${s.value}}}`,
-      boost: 1,
-      // Store source object for use in the renderer
-      source: {
-        value: s.value,
-        label: s.label || s.value,
-        description: s.description || "",
-        link: s.link,
-      },
-    })),
-  };
-}
-
-// Render function for suggestion items using React
-function renderSuggestionItem(completion: { label: string; detail?: string; source?: { link?: string; value?: string } }) {
-  // Create DOM container
-  const container = document.createElement("div");
-
-  // Create React root and render component
-  const root = createRoot(container);
-  root.render(<SuggestionItem label={completion.label} detail={completion.detail} link={completion.source?.link} />);
-
-  return container;
-}
-
 // Check the current document position for {{ pattern and show suggestions if found
 function checkForVariableStart(view: EditorView) {
-  const pos = view.state.selection.main.from;
-  const line = view.state.doc.lineAt(pos);
-  const lineStart = line.from;
-  const lineText = line.text;
-  const cursorPosInLine = pos - lineStart;
-
-  // Case 1: Check if we're inside {{}}
-  let varStartIndex = -1;
-  let varEndIndex = -1;
-
-  // Find the closest {{ before the cursor
-  for (let i = cursorPosInLine - 1; i >= 0; i--) {
-    if (lineText.substring(i, i + 2) === "{{") {
-      varStartIndex = i;
-      break;
-    }
-  }
-
-  // Find the closest }} after the cursor
-  if (varStartIndex >= 0) {
-    for (let i = cursorPosInLine; i < lineText?.length - 1; i++) {
-      if (lineText.substring(i, i + 2) === "}}") {
-        varEndIndex = i;
-        break;
-      }
-    }
-  }
-
-  // If we're inside {{}} pattern, show suggestions
-  if (varStartIndex >= 0 && varEndIndex >= 0) {
+  if (shouldOpenMenu(view.state, view.state.selection.main.head)) {
     startCompletion(view);
     return true;
   }
-
-  // Case 2: Check for unclosed {{ pattern
-  let varStart = -1;
-  for (let i = cursorPosInLine - 1; i >= 0; i--) {
-    if (lineText.substring(i, i + 2) === "{{") {
-      varStart = i;
-      break;
-    }
-  }
-
-  // If we found {{ and it's not at the end of a completed variable
-  if (varStart >= 0) {
-    const afterVarStart = lineText.substring(varStart);
-    if (!afterVarStart.match(/\}\}/)) {
-      // No closing }} found after {{, so we're in a variable declaration
-      startCompletion(view);
-      return true;
-    }
-  }
-
   return false;
 }
 
@@ -317,11 +262,52 @@ function placeholderExtension(placeholder: string) {
   });
 }
 
+/**
+ * Scrolls the nearest scroll box inside the editor (its own, or the container's when that has a max height)
+ * so pos is visible. Never scrolls the page.
+ */
+function scrollIntoEditorView(view: EditorView, pos: number, container: HTMLElement | null) {
+  let box: HTMLElement | null = view.scrollDOM;
+  while (box && box.scrollHeight <= box.clientHeight + 1) {
+    if (box === container) return;
+    box = box.parentElement;
+  }
+  if (!box) return;
+  const block = view.lineBlockAt(Math.min(pos, view.state.doc.length));
+  const top = view.documentTop - box.getBoundingClientRect().top + box.scrollTop + block.top;
+  if (top < box.scrollTop || top + block.height > box.scrollTop + box.clientHeight) box.scrollTop = Math.max(0, top - 24);
+}
+
 // Convert to memoized component with explicit props comparison and forward ref
 export const CMEditor = memo(
-  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed }, ref) => {
+  forwardRef<CMEditorRef, CMEditorProps>(({ value, onChange, suggestions, placeholder, className, onBlur, onKeyDown, multiLine = true, wordBreak = false, maxCharCount, onCharLimitExceed, validate = true, onAIEdit, onSendToChat, sendToChatLabel = "Chat", templateRules }, ref) => {
+    // Compared by content, so rules written inline don't rebuild the checks on every render
+    const templateRulesRef = useRef(templateRules);
+    templateRulesRef.current = templateRules;
+    const templateRulesKey = JSON.stringify(templateRules ?? {});
     const editorRef = useRef<HTMLDivElement>(null);
+    // Latest onAIEdit, so the editor always calls the current one without rebuilding
+    const aiEditRef = useRef(onAIEdit);
+    aiEditRef.current = onAIEdit;
+    const sendToChatRef = useRef(onSendToChat);
+    sendToChatRef.current = onSendToChat;
+    // Latest onBlur, called when focus leaves the editor and its popups (not when it moves into them)
+    const onBlurRef = useRef(onBlur);
+    onBlurRef.current = onBlur;
+    // Read by the editor's handlers on each use, so changing these props takes effect right away
+    const onKeyDownRef = useRef(onKeyDown);
+    onKeyDownRef.current = onKeyDown;
+    const maxCharCountRef = useRef(maxCharCount);
+    maxCharCountRef.current = maxCharCount;
+    const onCharLimitExceedRef = useRef(onCharLimitExceed);
+    onCharLimitExceedRef.current = onCharLimitExceed;
+    const multiLineRef = useRef(multiLine);
+    multiLineRef.current = multiLine;
+    const sendToChatExtension = (on: boolean, label: string) =>
+      on ? sendToChatFacet.of({ handler: (request) => sendToChatRef.current?.(request), label }) : [];
     const viewRef = useRef<EditorView | null>(null);
+    // Texts sent through onChange that the host hasn't passed back as value yet
+    const sentRef = useRef<string[]>([]);
     const initializedRef = useRef(false);
     const [isInitialized, setIsInitialized] = useState(false);
 
@@ -369,11 +355,21 @@ export const CMEditor = memo(
     // Memoize enhancedSuggestions to prevent recreating on every render
     const enhancedSuggestions = useMemo(() => suggestions.map((s) => ({ ...s, source: s })), [suggestions]);
 
+    // A press on the empty space around the text would move the focus to the page (and fire onBlur)
+    // before the click below puts it back: keep it where it is
+    const handleContainerMouseDown = (e: React.MouseEvent) => {
+      if (e.target === e.currentTarget && viewRef.current?.hasFocus) e.preventDefault();
+    };
+
     // Handle clicks on the container to focus the editor
     const handleContainerClick = (e: React.MouseEvent) => {
-      if (viewRef.current && e.target === e.currentTarget) {
-        // Only handle clicks directly on the container (not on editor content)
-        viewRef.current.focus();
+      const view = viewRef.current;
+      if (view && e.target === e.currentTarget) {
+        // Only clicks directly on the container (the empty space around the text, e.g. below the last
+        // line): put the cursor at the nearest text, like a textarea. A plain "select" (not a pointer
+        // click) also clears any {{ }} block an earlier click picked for Ask AI
+        view.dispatch({ selection: { anchor: view.posAtCoords({ x: e.clientX, y: e.clientY }, false) }, userEvent: "select" });
+        view.focus();
       }
     };
 
@@ -385,7 +381,7 @@ export const CMEditor = memo(
       const baseExtensions = [
         // Basic editor setup
         // Only apply line wrapping if not in single-line mode
-        multiLine !== false ? EditorView.lineWrapping : [],
+        lineWrapCompartment.of(multiLine !== false ? EditorView.lineWrapping : []),
         syntaxHighlighting(highlightStyle),
 
         // Add custom styling for single-line mode
@@ -409,46 +405,30 @@ export const CMEditor = memo(
         }),
 
         // Placeholder (if provided)
-        placeholder ? placeholderExtension(placeholder) : [],
+        placeholderCompartment.of(placeholder ? placeholderExtension(placeholder) : []),
 
-        // History extension for undo/redo functionality
-        history(),
+        // Undo/redo. In a compartment so a whole new value can start a fresh history
+        historyCompartment.of(history()),
 
-        // Add a high-priority keymap handler for Enter to ensure we catch it first
-        keymap.of([
-          {
-            key: "Enter",
-            run: (view) => {
-              // Check if adding a newline would exceed the limit
-              if (maxCharCount !== undefined) {
-                const currentLength = view.state.doc.length;
-                if (currentLength >= maxCharCount) {
-                  if (onCharLimitExceed) {
-                    const currentValue = view.state.doc.toString();
-                    onCharLimitExceed(currentValue + "\n", currentValue);
-                  }
-                  return true; // Prevent the enter key
-                }
-              }
-
-              if (onKeyDown) {
-                const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true });
-                onKeyDown(event);
-                if (event.defaultPrevented) {
-                  return true;
-                }
-              }
-
-              // If multiLine is false, always prevent new lines
-              if (multiLine === false) {
-                return true;
-              }
-
-              return false;
+        // The host's onKeyDown sees each key first and can stop the editor's own handling with preventDefault().
+        // Not while the {{ menu is open: Enter and the arrows pick from the menu then
+        Prec.highest(
+          EditorView.domEventHandlers({
+            keydown: (event, view) => {
+              if (completionStatus(view.state) === "active") return false;
+              onKeyDownRef.current?.(event);
+              return event.defaultPrevented;
             },
-            preventDefault: true,
-          },
-        ]),
+          })
+        ),
+
+        // A single-line editor takes no line breaks (pasted ones become spaces, see limitTransaction)
+        Prec.high(
+          keymap.of([
+            { key: "Enter", run: () => multiLineRef.current === false, shift: () => multiLineRef.current === false },
+            { key: "Mod-Enter", run: () => multiLineRef.current === false },
+          ])
+        ),
 
         // Ensure space key is not accidentally intercepted
         keymap.of([
@@ -471,149 +451,25 @@ export const CMEditor = memo(
         // Variable highlighting
         variableField,
 
-        // Handle events in a compartment so they can be updated when props change
-        eventHandlersCompartment.of(
-          EditorView.domEventHandlers({
-            paste: (event) => {
-              console.log("[CMEditor] Paste event triggered in eventHandlersCompartment");
-              if (maxCharCount !== undefined && viewRef.current) {
-                console.log("[CMEditor] Handling paste with maxCharCount:", maxCharCount);
-                event.preventDefault(); // Always prevent default paste
-
-                const clipboardData = event.clipboardData;
-                if (clipboardData) {
-                  const pastedText = clipboardData.getData("text");
-                  console.log("[CMEditor] Pasted text:", pastedText);
-                  const currentValue = viewRef.current.state.doc.toString();
-                  const selection = viewRef.current.state.selection.main;
-                  console.log("[CMEditor] Current selection:", { from: selection.from, to: selection.to });
-
-                  // Ensure valid selection points
-                  const safeFrom = Math.max(0, Math.min(selection.from, currentValue.length));
-                  const safeTo = Math.max(0, Math.min(selection.to, currentValue.length));
-
-                  // Calculate what the new value would be after paste
-                  const beforeSelection = currentValue.slice(0, safeFrom);
-                  const afterSelection = currentValue.slice(safeTo);
-                  const wouldBeValue = beforeSelection + pastedText + afterSelection;
-                  console.log("[CMEditor] Would be value length:", wouldBeValue.length);
-
-                  if (wouldBeValue.length > maxCharCount) {
-                    console.log("[CMEditor] Paste would exceed maxCharCount");
-                    // Calculate how much of the pasted text we can actually use
-                    const availableSpace = maxCharCount - (beforeSelection.length + afterSelection.length);
-                    const truncatedPaste = pastedText.slice(0, Math.max(0, availableSpace));
-                    const truncatedValue = beforeSelection + truncatedPaste + afterSelection;
-
-                    // Call the callback if provided
-                    if (onCharLimitExceed) {
-                      console.log("[CMEditor] Calling onCharLimitExceed with truncated value");
-                      onCharLimitExceed(wouldBeValue, truncatedValue);
-                    }
-
-                    // Insert the truncated paste with safe selection points
-                    viewRef.current.dispatch({
-                      changes: {
-                        from: safeFrom,
-                        to: safeTo,
-                        insert: truncatedPaste,
-                      },
-                      selection: { anchor: safeFrom + truncatedPaste.length },
-                    });
-                    console.log("[CMEditor] Inserted truncated paste:", truncatedPaste);
-                  } else {
-                    console.log("[CMEditor] Inserting full pasted text");
-                    // If within limits, just insert the pasted text with safe selection points
-                    viewRef.current.dispatch({
-                      changes: {
-                        from: safeFrom,
-                        to: safeTo,
-                        insert: pastedText,
-                      },
-                      selection: { anchor: safeFrom + pastedText.length },
-                    });
-                  }
-                } else {
-                  console.warn("[CMEditor] No clipboard data available");
-                }
-                return true; // Prevent default paste behavior
-              }
-              console.log("[CMEditor] No maxCharCount, allowing default paste");
-              return false;
-            },
-            blur: () => {
-              if (onBlur) {
-                onBlur({ target: { value: viewRef.current?.state?.doc?.toString() || "" } });
-              }
-              return false;
-            },
-            keydown: (event) => {
-              if (onKeyDown) {
-                onKeyDown(event);
-              }
-              return false;
-            },
-          })
-        ),
-
         // Custom autocompletion in a compartment for easy reconfiguration
-        autocompleteCompartment.of(
-          autocompletion({
-            override: [(ctx) => variableCompletionSource(ctx, enhancedSuggestions)],
-            activateOnTyping: true,
-            closeOnBlur: false,
-            addToOptions: [
-              {
-                render: renderSuggestionItem,
-                position: 20,
-              },
-            ],
-            icons: false,
-          })
-        ),
+        autocompleteCompartment.of(menuAutocompletion(enhancedSuggestions)),
+        categoryField,
+        menuSearchField,
+        menuHeaderPlugin,
+        openPickerOnClick,
 
-        // Update parent on changes - in a compartment so it can be reconfigured when onChange changes
-        changeListenerCompartment.of(
-          EditorView.updateListener.of((update) => {
-            if (update.docChanged) {
-              const newValue = update.state?.doc?.toString() || "";
+        // Underlines for broken {{ }} tags, and clickable timezone / format values
+        templateConfigCompartment.of(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate, templateRulesRef.current))),
+        templateIssuesField,
 
-              // Check if we're at or exceeding the character limit
-              if (maxCharCount !== undefined && newValue.length > maxCharCount) {
-                const truncatedValue = newValue.slice(0, maxCharCount);
+        // "Edit with AI" on selected text (only when the host passes onAIEdit)
+        aiEditCompartment.of(onAIEdit ? aiEditFacet.of((request, signal) => aiEditRef.current!(request, signal)) : []),
+        aiEditExtension,
+        focusLeaveWatcher((view) => onBlurRef.current?.({ target: { value: view.state.doc.toString() } }), true),
+        sendToChatCompartment.of(sendToChatExtension(!!onSendToChat, sendToChatLabel)),
 
-                // Call the callback if provided
-                if (onCharLimitExceed) {
-                  onCharLimitExceed(newValue, truncatedValue);
-                }
-
-                // Prevent the change by reverting to the truncated value
-                update.view.dispatch({
-                  changes: {
-                    from: 0,
-                    to: update.state.doc.length,
-                    insert: truncatedValue,
-                  },
-                });
-                onChange(truncatedValue);
-                return;
-              }
-
-              if (newValue !== value) {
-                onChange(newValue);
-
-                // Check if we should show suggestions after any document change
-                if (update.transactions.some((tr) => tr.isUserEvent("input.type") || tr.isUserEvent("delete"))) {
-                  setTimeout(() => {
-                    if (viewRef.current) {
-                      checkForVariableStart(viewRef.current);
-                    }
-                  }, 10);
-                }
-              }
-            }
-          })
-        ),
+        // Calls onChange; set by the effect below once the editor is ready
+        changeListenerCompartment.of([]),
 
         // Custom keymap for autocompletion and checking for {{ after deleting
         keymap.of([
@@ -648,150 +504,10 @@ export const CMEditor = memo(
           },
         ]),
 
-        // Also add a keymap to prevent input when at character limit
-        keymap.of([
-          {
-            key: "Enter",
-            run: (view) => {
-              if (maxCharCount !== undefined && view.state.doc.length >= maxCharCount) {
-                return true; // Prevent input when at character limit
-              }
-              // ... rest of Enter key handling
-              return false;
-            },
-          },
-          {
-            any: (view, event) => {
-              if (maxCharCount !== undefined && view.state.doc.length >= maxCharCount && event.key.length === 1 && !event.ctrlKey && !event.metaKey) {
-                return true; // Prevent regular character input when at limit
-              }
-              return false;
-            },
-          },
-        ]),
-
-        // Add strict input handling for paste and other inputs
-        EditorView.inputHandler.of((view, from, to, text) => {
-          console.log("[CMEditor] Input handler called with text:", text);
-          if (maxCharCount === undefined) {
-            console.log("[CMEditor] No maxCharCount in strict input handler");
-            return false;
-          }
-
-          const currentContent = view.state.doc.toString();
-          const beforeSelection = currentContent.slice(0, from);
-          const afterSelection = currentContent.slice(to);
-          const wouldBeContent = beforeSelection + text + afterSelection;
-          console.log("[CMEditor] Would be content length:", wouldBeContent.length, "maxCharCount:", maxCharCount);
-
-          if (wouldBeContent.length > maxCharCount) {
-            console.log("[CMEditor] Content would exceed maxCharCount");
-            // Calculate how much we can actually insert
-            const availableSpace = maxCharCount - (beforeSelection.length + afterSelection.length);
-            if (availableSpace <= 0) {
-              console.log("[CMEditor] No space available for input");
-              if (onCharLimitExceed) {
-                onCharLimitExceed(wouldBeContent, currentContent);
-              }
-              return true; // Prevent any input
-            }
-
-            const truncatedText = text.slice(0, availableSpace);
-            console.log("[CMEditor] Using truncated text:", truncatedText);
-            if (onCharLimitExceed) {
-              onCharLimitExceed(wouldBeContent, beforeSelection + truncatedText + afterSelection);
-            }
-
-            // Manually insert the truncated text and position cursor at end of insertion
-            view.dispatch({
-              changes: { from, to, insert: truncatedText },
-              selection: { anchor: from + truncatedText.length },
-            });
-            console.log("[CMEditor] Dispatched truncated text changes");
-            return true;
-          }
-          console.log("[CMEditor] Content within limits, allowing default handling");
-          return false;
-        }),
-
-        // Prevent paste event from bypassing our input handler
-        EditorView.domEventHandlers({
-          paste: (event) => {
-            console.log("[CMEditor] Paste event triggered in input handler");
-            if (maxCharCount !== undefined) {
-              console.log("[CMEditor] Handling paste in input handler with maxCharCount:", maxCharCount);
-              event.preventDefault();
-              const clipboardData = event.clipboardData;
-              if (clipboardData && viewRef.current) {
-                const text = clipboardData.getData("text");
-                console.log("[CMEditor] Got text from clipboard:", text);
-                const selection = viewRef.current.state.selection.main;
-                console.log("[CMEditor] Current selection:", { from: selection.from, to: selection.to });
-
-                // Let our input handler deal with the actual insertion
-                viewRef.current.dispatch({
-                  changes: {
-                    from: selection.from,
-                    to: selection.to,
-                    insert: text,
-                  },
-                  selection: { anchor: selection.from + text.length },
-                });
-                console.log("[CMEditor] Dispatched paste changes");
-              } else {
-                console.warn("[CMEditor] No clipboard data or view reference available");
-              }
-              return true;
-            }
-            console.log("[CMEditor] No maxCharCount in input handler, allowing default paste");
-            return false;
-          },
-          blur: () => {
-            if (onBlur) {
-              onBlur({ target: { value: viewRef.current?.state?.doc?.toString() || "" } });
-            }
-            return false;
-          },
-          keydown: (event) => {
-            if (onKeyDown) {
-              onKeyDown(event);
-            }
-            return false;
-          },
-        }),
-
-        // Add a state field to enforce the character limit
-        StateField.define({
-          create: () => null,
-          update: (value, tr) => {
-            if (maxCharCount === undefined) return null;
-
-            if (tr.docChanged) {
-              const newContent = tr.newDoc.toString();
-              if (newContent.length > maxCharCount) {
-                // If somehow the content exceeds the limit, truncate it
-                setTimeout(() => {
-                  if (viewRef.current) {
-                    const truncated = newContent.slice(0, maxCharCount);
-                    if (onCharLimitExceed) {
-                      onCharLimitExceed(newContent, truncated);
-                    }
-                    const lastValidCursor = Math.min(tr.selection?.main.head || 0, maxCharCount);
-                    viewRef.current.dispatch({
-                      changes: {
-                        from: 0,
-                        to: tr.newDoc.length,
-                        insert: truncated,
-                      },
-                      selection: { anchor: lastValidCursor },
-                    });
-                  }
-                }, 0);
-              }
-            }
-            return null;
-          },
-        }),
+        // Character limit and single line, for typing, paste, drop, the {{ menu and AI edits alike
+        EditorState.transactionFilter.of((tr) =>
+          limitTransaction(tr, maxCharCountRef.current, multiLineRef.current === false, (attempted, kept) => onCharLimitExceedRef.current?.(attempted, kept))
+        ),
       ];
 
       const state = EditorState.create({
@@ -834,19 +550,22 @@ export const CMEditor = memo(
       if (!viewRef.current || !isInitialized) return;
 
       const newChangeListener = EditorView.updateListener.of((update) => {
-        if (update.docChanged) {
+        // Every change except a value from the host goes to onChange
+        if (update.docChanged && !update.transactions.some((tr) => tr.annotation(externalValue))) {
           const newValue = update.state?.doc?.toString() || "";
-          if (newValue !== value) {
-            onChange(newValue);
+          const sent = sentRef.current;
+          sent.push(newValue);
+          // A host that never passes the text back mustn't grow this forever
+          if (sent.length > 100) sent.splice(0, sent.length - 100);
+          onChange(newValue);
 
-            // Check if we should show suggestions after any document change
-            if (update.transactions.some((tr) => tr.isUserEvent("input.type") || tr.isUserEvent("delete"))) {
-              setTimeout(() => {
-                if (viewRef.current) {
-                  checkForVariableStart(viewRef.current);
-                }
-              }, 10);
-            }
+          // Check if we should show suggestions after any document change
+          if (update.transactions.some((tr) => tr.isUserEvent("input.type") || tr.isUserEvent("delete"))) {
+            setTimeout(() => {
+              if (viewRef.current) {
+                checkForVariableStart(viewRef.current);
+              }
+            }, 10);
           }
         }
       });
@@ -854,77 +573,99 @@ export const CMEditor = memo(
       viewRef.current.dispatch({
         effects: changeListenerCompartment.reconfigure(newChangeListener),
       });
-    }, [onChange, value, isInitialized]);
+    }, [onChange, isInitialized]);
 
-    // Update event handlers when they change
+    // Placeholder and line wrapping follow their props
     useEffect(() => {
       if (!viewRef.current || !isInitialized) return;
-
-      const newEventHandlers = EditorView.domEventHandlers({
-        blur: () => {
-          if (onBlur) {
-            onBlur({ target: { value: viewRef.current?.state?.doc?.toString() || "" } });
-          }
-          return false;
-        },
-        keydown: (event) => {
-          if (onKeyDown) {
-            onKeyDown(event);
-          }
-          return false;
-        },
-      });
-
       viewRef.current.dispatch({
-        effects: eventHandlersCompartment.reconfigure(newEventHandlers),
+        effects: [
+          placeholderCompartment.reconfigure(placeholder ? placeholderExtension(placeholder) : []),
+          lineWrapCompartment.reconfigure(multiLine !== false ? EditorView.lineWrapping : []),
+        ],
       });
-    }, [onBlur, onKeyDown, isInitialized]);
+    }, [placeholder, multiLine, isInitialized]);
 
     // Update suggestions using compartment when they change
     useEffect(() => {
       if (!viewRef.current || !isInitialized) return;
 
-      const newAutocomplete = autocompletion({
-        override: [(ctx) => variableCompletionSource(ctx, enhancedSuggestions)],
-        activateOnTyping: true,
-        closeOnBlur: false,
-        addToOptions: [
-          {
-            render: renderSuggestionItem,
-            position: 20,
-          },
-        ],
-        icons: false,
-      });
+      const newAutocomplete = menuAutocompletion(enhancedSuggestions);
 
       // Update only the autocompletion part using the compartment
       viewRef.current.dispatch({
-        effects: autocompleteCompartment.reconfigure(newAutocomplete),
+        effects: [
+          autocompleteCompartment.reconfigure(newAutocomplete),
+          templateConfigCompartment.reconfigure(templateConfigFacet.of(buildTemplateConfig(enhancedSuggestions, validate, templateRulesRef.current))),
+        ],
       });
-    }, [enhancedSuggestions, isInitialized]); // Only when suggestions change
+    }, [enhancedSuggestions, validate, templateRulesKey, isInitialized]); // Only when suggestions or rules change
 
-    // Update content when value prop changes with safer selection handling
+    // Turn "Edit with AI" on or off when onAIEdit is added or removed
+    const hasAIEdit = !!onAIEdit;
+    useEffect(() => {
+      if (!viewRef.current || !isInitialized) return;
+      viewRef.current.dispatch({
+        effects: aiEditCompartment.reconfigure(hasAIEdit ? aiEditFacet.of((request, signal) => aiEditRef.current!(request, signal)) : []),
+      });
+    }, [hasAIEdit, isInitialized]);
+
+    // Show or hide the "send to chat" buttons when onSendToChat is added or removed
+    const hasSendToChat = !!onSendToChat;
+    useEffect(() => {
+      if (!viewRef.current || !isInitialized) return;
+      viewRef.current.dispatch({ effects: sendToChatCompartment.reconfigure(sendToChatExtension(hasSendToChat, sendToChatLabel)) });
+    }, [hasSendToChat, sendToChatLabel, isInitialized]);
+
+    // A new value from the host replaces the text and starts a fresh undo history: Ctrl+Z undoes only what
+    // was typed since, so it can never bring back an earlier text (another record, say) or edits made to it.
+    // Changes the host wants undoable go through the ref (insertTextAtCursor, transformSelection)
     useEffect(() => {
       if (!viewRef.current || !isInitialized) return;
 
       const currentValue = viewRef.current.state?.doc?.toString() || "";
-      if (value !== currentValue) {
+      // The editor keeps line breaks as \n
+      const next = (value || "").replace(/\r\n?/g, "\n");
+      // A text the editor sent: the host catching up, maybe behind newer typing that's on its way too
+      const sent = sentRef.current;
+      const echo = sent.indexOf(next);
+      if (echo !== -1) {
+        sent.splice(0, echo + 1);
+        return;
+      }
+      if (next !== currentValue) {
+        sent.length = 0;
         // Check if autocompletion is currently active
         const autocompleteActive = viewRef.current.dom.querySelector(".cm-tooltip-autocomplete") !== null;
 
-        // Calculate a safe cursor position to prevent RangeError
-        const safePos = Math.min(value?.length || 0, viewRef.current.state?.doc?.length || 0);
+        // Replace only the part that changed, so the cursor and scroll position can follow it
+        let start = 0;
+        const shorter = Math.min(currentValue.length, next.length);
+        while (start < shorter && currentValue.charCodeAt(start) === next.charCodeAt(start)) start++;
+        let endOld = currentValue.length;
+        let endNew = next.length;
+        while (endOld > start && endNew > start && currentValue.charCodeAt(endOld - 1) === next.charCodeAt(endNew - 1)) {
+          endOld--;
+          endNew--;
+        }
 
-        viewRef.current.dispatch({
-          changes: {
-            from: 0,
-            to: viewRef.current.state?.doc?.length || 0,
-            insert: value || "",
-          },
-          // Use a safer selection
-          selection: { anchor: safePos },
-          scrollIntoView: true,
+        const view = viewRef.current;
+        const focused = view.hasFocus;
+        view.dispatch({
+          changes: { from: start, to: endOld, insert: next.slice(start, endNew) },
+          // Only move the cursor (and scroll the page to it) when the user is in this editor
+          ...(focused ? { selection: { anchor: endNew }, scrollIntoView: true } : {}),
+          annotations: [externalValue.of(true), Transaction.addToHistory.of(false)],
+          // Drop the old undo steps too: CodeMirror would otherwise apply them to the new text
+          effects: historyCompartment.reconfigure([]),
         });
+        view.dispatch({ effects: historyCompartment.reconfigure(history()) });
+        // Not focused: show the change inside the editor's own scroll box, without moving the page. A text
+        // that's mostly new (another record) shows from the top
+        if (!focused) {
+          const kept = start + (currentValue.length - endOld);
+          scrollIntoEditorView(view, kept * 2 >= currentValue.length ? start : 0, editorRef.current);
+        }
 
         // If autocompletion was active, restore it after the update
         if (autocompleteActive) {
@@ -996,7 +737,7 @@ export const CMEditor = memo(
       }
     }, [multiLine, isInitialized]);
 
-    return <EditorContainer className={`${className || ""} ${multiLine === false ? "single-line" : ""} ${wordBreak ? "word-break" : ""}`} ref={editorRef} onClick={handleContainerClick} />;
+    return <EditorContainer className={`${className || ""} ${multiLine === false ? "single-line" : ""} ${wordBreak ? "word-break" : ""}`} ref={editorRef} onMouseDown={handleContainerMouseDown} onClick={handleContainerClick} />;
   }),
   (prevProps, nextProps) => {
     // Custom comparison function to determine if re-render is needed
@@ -1010,7 +751,13 @@ export const CMEditor = memo(
       prevProps.multiLine === nextProps.multiLine &&
       prevProps.wordBreak === nextProps.wordBreak &&
       JSON.stringify(prevProps.suggestions) === JSON.stringify(nextProps.suggestions) &&
-      prevProps.maxCharCount === nextProps.maxCharCount
+      prevProps.maxCharCount === nextProps.maxCharCount &&
+      prevProps.onCharLimitExceed === nextProps.onCharLimitExceed &&
+      prevProps.validate === nextProps.validate &&
+      prevProps.onAIEdit === nextProps.onAIEdit &&
+      prevProps.onSendToChat === nextProps.onSendToChat &&
+      prevProps.sendToChatLabel === nextProps.sendToChatLabel &&
+      JSON.stringify(prevProps.templateRules ?? {}) === JSON.stringify(nextProps.templateRules ?? {})
     );
   }
 );
@@ -1143,6 +890,41 @@ const EditorContainer = styled.div`
     /* font-weight: 500; */
   }
 
+  /* Broken {{ }} tags (hover shows the reason) */
+  .cm-template-error {
+    color: hsl(0 72% 45%);
+    background-color: hsl(0 84% 60% / 0.12);
+    border-radius: 2px;
+    text-decoration: underline wavy hsl(0 84% 60%);
+    text-decoration-skip-ink: none;
+    text-underline-offset: 3px;
+  }
+  .cm-template-warning {
+    color: hsl(30 90% 38%);
+    background-color: hsl(38 92% 50% / 0.12);
+    border-radius: 2px;
+    text-decoration: underline wavy hsl(38 92% 50%);
+    text-decoration-skip-ink: none;
+    text-underline-offset: 3px;
+  }
+  /* A wrong variable shows red even though it's also clickable */
+  .cm-template-error .cm-picker-value,
+  .cm-template-error.cm-picker-value {
+    border-bottom-color: hsl(0 84% 60% / 0.6);
+  }
+
+  /* timezone='…' / format='…' values open a picker on click */
+  .cm-picker-value {
+    cursor: pointer;
+    border-bottom: 1px dashed hsl(var(--primary) / 0.6);
+    border-radius: 2px;
+
+    &:hover {
+      background-color: hsl(var(--primary) / 0.15);
+      border-bottom-style: solid;
+    }
+  }
+
   .cm-placeholder {
     color: hsl(var(--foreground) / 0.5);
     pointer-events: none;
@@ -1154,6 +936,9 @@ const EditorContainer = styled.div`
   }
 
   .cm-tooltip {
+    /* Popups (the {{ menu, Ask AI) sit inside the editor: don't inherit its line height
+       (single-line mode sets 38px for the text, which made every row and the search box tall) */
+    line-height: 1.43;
     background-color: hsl(var(--background));
     border: 1px solid hsl(var(--border));
     border-radius: 4px;
@@ -1167,14 +952,219 @@ const EditorContainer = styled.div`
     white-space: pre-wrap;
   }
 
+  && .cm-tooltip.cm-tooltip-autocomplete {
+    max-height: none;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    /* Follows the editor's text size (12px to 14px), so a small editor gets a smaller menu.
+       Sizes below are in em: at 14px they match the old pixel values */
+    font-size: clamp(12px, 1em, 14px);
+    width: 25.714em; /* 360px */
+    max-width: calc(100vw - 24px);
+    border-radius: 8px;
+  }
+
+  .cm-menu-header {
+    padding: 0.571em 0.571em 0.429em;
+    border-bottom: 1px solid hsl(var(--border));
+    background-color: hsl(var(--background));
+  }
+
+  .cm-menu-search {
+    display: flex;
+    align-items: center;
+    gap: 0.462em;
+    padding: 0.385em 0.615em;
+    border: 1px solid hsl(var(--border));
+    border-radius: 6px;
+    font-size: 0.929em;
+    color: hsl(var(--foreground) / 0.5);
+
+    svg {
+      flex-shrink: 0;
+    }
+  }
+
+  .cm-menu-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    padding: 0;
+    font: inherit;
+    color: hsl(var(--foreground));
+  }
+
+  .cm-menu-input::placeholder {
+    color: hsl(var(--foreground) / 0.5);
+  }
+
+  .cm-menu-search:focus-within {
+    border-color: hsl(var(--primary) / 0.6);
+  }
+
+  .cm-menu-query {
+    flex: 1;
+    color: hsl(var(--foreground));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cm-menu-placeholder {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cm-menu-count {
+    font-size: 0.846em; /* inside the search row */
+    padding: 0 0.545em;
+    border-radius: 9999px;
+    background-color: hsl(var(--foreground) / 0.06);
+  }
+
+  .cm-menu-chips-row {
+    position: relative;
+    margin-top: 0.429em;
+  }
+
+  .cm-menu-chips-arrow {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 1;
+    width: 1.556em;
+    padding: 0;
+    border: none;
+    font: inherit;
+    font-size: 1.286em;
+    line-height: 1;
+    color: hsl(var(--foreground) / 0.7);
+    cursor: pointer;
+
+    &:hover {
+      color: hsl(var(--primary));
+    }
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  .cm-menu-chips-arrow-left {
+    left: 0;
+    text-align: left;
+    background: linear-gradient(to right, hsl(var(--background)) 55%, transparent);
+  }
+
+  .cm-menu-chips-arrow-right {
+    right: 0;
+    text-align: right;
+    background: linear-gradient(to left, hsl(var(--background)) 55%, transparent);
+  }
+
+  .cm-menu-chips {
+    display: flex;
+    gap: 0.286em;
+    overflow-x: auto;
+    scrollbar-width: none;
+
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
+  .cm-menu-chip {
+    flex-shrink: 0;
+    font: inherit;
+    font-size: 0.857em;
+    line-height: 1;
+    padding: 0.417em 0.667em;
+    border: 1px solid hsl(var(--border));
+    border-radius: 9999px;
+    background: transparent;
+    color: hsl(var(--foreground) / 0.7);
+    cursor: pointer;
+
+    &:hover {
+      background-color: hsl(var(--primary) / 0.08);
+    }
+  }
+
+  .cm-menu-chip-active {
+    border-color: hsl(var(--primary));
+    background-color: hsl(var(--primary) / 0.1);
+    color: hsl(var(--primary));
+  }
+
+  .cm-menu-hint {
+    margin-top: 0.364em;
+    font-size: 0.786em;
+    color: hsl(var(--foreground) / 0.5);
+  }
+
   .cm-tooltip-autocomplete {
     & > ul {
       font-family: inherit;
-      max-height: 380px;
-      width: 320px;
+      max-height: 22.857em; /* 320px */
+      width: 100%;
+      min-width: 0;
       overflow-y: auto;
-      padding: 4px 0;
+      padding: 0.286em 0;
       white-space: pre-wrap;
+    }
+
+    /* More specific than CodeMirror's own rule (opacity 0.7, 1px padding), which otherwise wins and
+       lets the rows scrolling under this sticky label show through it */
+    &.cm-tooltip.cm-tooltip > ul > completion-section {
+      display: block;
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      opacity: 1;
+      padding: 0.545em 0.909em 0.364em;
+      font-size: 0.786em;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      color: hsl(var(--foreground) / 0.5);
+      background-color: hsl(var(--background));
+      border-bottom: none;
+    }
+
+    .cm-suggestion-meta {
+      font-size: 0.857em;
+      color: hsl(var(--foreground) / 0.55);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cm-suggestion-format .cm-suggestion-meta {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.786em;
+    }
+
+    .cm-suggestion-badge {
+      font-size: 0.786em;
+      padding: 1px 0.545em;
+      border-radius: 4px;
+      white-space: nowrap;
+      color: hsl(var(--foreground) / 0.6);
+      background-color: hsl(var(--foreground) / 0.06);
+    }
+
+    .cm-suggestion-current-tag {
+      margin-left: 0.6em;
+      font-size: 0.714em;
+      padding: 1px 0.5em;
+      border-radius: 4px;
+      vertical-align: 1px;
+      color: hsl(var(--primary));
+      background-color: hsl(var(--primary) / 0.1);
     }
 
     .cm-completionLabel {
@@ -1188,7 +1178,7 @@ const EditorContainer = styled.div`
     }
 
     .cm-suggestion-item {
-      padding: 8px 10px;
+      padding: 0.571em 0.714em;
       border-bottom: 1px solid #f0f0f0;
       display: flex;
       justify-content: space-between;
@@ -1201,16 +1191,22 @@ const EditorContainer = styled.div`
 
     .cm-suggestion-left {
       flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .cm-suggestion-right {
-      margin-left: 8px;
+      margin-left: 0.571em;
+      display: flex;
+      align-items: center;
+      gap: 0.429em;
+      flex-shrink: 0;
 
       a {
-        font-size: 12px;
+        font-size: 0.857em;
         color: hsl(var(--primary));
         text-decoration: none;
-        padding: 2px 6px;
+        padding: 2px 0.5em;
         border-radius: 4px;
         background-color: hsl(var(--primary) / 0.1);
 
@@ -1222,27 +1218,27 @@ const EditorContainer = styled.div`
 
     .cm-suggestion-label {
       color: hsl(var(--foreground) / 0.9);
-      font-size: 14px;
+      font-size: 1em;
       margin-bottom: 2px;
       font-weight: normal;
     }
 
     .cm-suggestion-description {
-      font-size: 12px;
+      font-size: 0.857em;
       color: hsl(var(--foreground) / 0.6);
       margin-bottom: 2px;
       white-space: pre-wrap;
     }
 
     .cm-suggestion-link {
-      font-size: 11px;
+      font-size: 0.786em;
       color: #1890ff;
       text-decoration: underline;
     }
 
     .cm-suggestion-info {
-      padding: 8px;
-      font-size: 13px;
+      padding: 0.571em;
+      font-size: 0.929em;
       line-height: 1.4;
 
       a {
@@ -1273,5 +1269,376 @@ const EditorContainer = styled.div`
   }
   && .cm-tooltip-autocomplete ul li[aria-selected] {
     background-color: hsl(var(--primary) / 0.1);
+  }
+
+  /* ── "Ask AI" (aiEdit.ts) ── */
+  --cm-ai: var(--color-ai, #6d28d9);
+
+  /* The panel element is the tooltip itself: lift the generic .cm-tooltip 300px cap, which
+     cut off the actions under a long suggestion with no way to scroll to them */
+  && .cm-tooltip.cm-ai-panel {
+    max-height: none;
+    overflow-x: hidden;
+    /* Only scrolls in a very small space, once the suggestion can't shrink any more */
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  /* The block is scrolled under something else on the page (a sticky header): hide the box, keep its state */
+  && .cm-tooltip.cm-ai-covered {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* The text the panel is editing */
+  .cm-ai-target {
+    background: color-mix(in srgb, var(--cm-ai) 14%, transparent);
+    border-radius: 2px;
+  }
+
+  /* The {{ }} block the toolbar will act on after a click */
+  .cm-editor.cm-focused .cm-ai-click-target {
+    background: color-mix(in srgb, var(--cm-ai) 7%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--cm-ai) 25%, transparent);
+    border-radius: 3px;
+  }
+
+  /* Toolbar under selected text */
+  .cm-editor:not(.cm-focused) .cm-ai-toolbar {
+    display: none;
+  }
+  .cm-ai-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-top: 6px;
+    padding: 3px;
+    border-radius: 10px;
+    /* Follows the editor's text size (12px to 14px), like the {{ menu; em sizes below match the old pixels at 14px */
+    font-size: clamp(12px, 1em, 14px);
+    border: 1px solid hsl(var(--border));
+    background: hsl(var(--background));
+    box-shadow: 0 8px 24px -8px rgba(15, 23, 42, 0.25), 0 2px 4px rgba(15, 23, 42, 0.06);
+    animation: cm-ai-pop 120ms ease-out;
+  }
+  /* Above a clicked block: lift it off the text (the editor sets "top", so a negative margin moves it) */
+  .cm-ai-toolbar.is-above {
+    margin-top: -6px;
+  }
+  .cm-ai-toolbar button {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4em;
+    height: 2.24em;
+    padding: 0 0.72em;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    font: inherit;
+    font-size: 0.893em;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 120ms, color 120ms;
+  }
+  .cm-ai-toolbar-ask {
+    color: var(--cm-ai);
+    font-weight: 600 !important;
+  }
+  .cm-ai-toolbar-ask:hover {
+    background: color-mix(in srgb, var(--cm-ai) 10%, transparent);
+  }
+  .cm-ai-toolbar-btn {
+    color: hsl(var(--foreground) / 0.7);
+  }
+  .cm-ai-toolbar-btn svg {
+    opacity: 0.75;
+  }
+  .cm-ai-toolbar-btn:hover {
+    background: hsl(var(--foreground) / 0.06);
+    color: hsl(var(--foreground));
+  }
+  .cm-ai-toolbar-btn.is-danger {
+    color: hsl(0 72% 45%);
+  }
+  .cm-ai-toolbar-btn.is-danger:hover {
+    background: hsl(0 72% 50% / 0.08);
+  }
+  .cm-ai-toolbar-divider {
+    width: 1px;
+    height: 1.143em;
+    margin: 0 3px;
+    background: hsl(var(--border));
+  }
+
+  /* Panel */
+  .cm-ai-panel {
+    width: 33.846em; /* 440px */
+    max-width: calc(100vw - 32px);
+    margin-top: 6px;
+    border-radius: 12px;
+    border: 1px solid hsl(var(--border));
+    background: hsl(var(--background));
+    box-shadow: 0 16px 40px -12px rgba(15, 23, 42, 0.3), 0 2px 6px rgba(15, 23, 42, 0.06);
+    color: hsl(var(--foreground));
+    /* 13px next to a 14px editor, scaled down with smaller editors (like the {{ menu); em sizes in the panel are relative to this */
+    font-size: clamp(11.143px, 0.929em, 13px);
+    overflow: hidden;
+    cursor: default;
+    animation: cm-ai-pop 140ms ease-out;
+    /* When there isn't room for the whole panel CodeMirror sets a height on it:
+       the suggestion scrolls and the input and actions stay visible */
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+  }
+  /* Focusable so a click on its text keeps the focus in the editor; no ring for that */
+  .cm-ai-panel:focus {
+    outline: none;
+  }
+
+  /* Flipped above the text when there's more room there: keep the gap on that side */
+
+  .cm-ai-panel.cm-tooltip-above {
+    margin-top: -6px;
+  }
+  .cm-ai-panel > * {
+    flex-shrink: 0;
+  }
+  /* Only the suggestion shrinks, and only its text scrolls (header and note stay) */
+  .cm-ai-panel > .cm-ai-result {
+    flex-shrink: 1;
+    min-height: 4.923em;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .cm-ai-result > .cm-ai-preview,
+  .cm-ai-result > .cm-ai-explanation {
+    flex-shrink: 1;
+    min-height: 1.55em;
+    overscroll-behavior: contain;
+  }
+  .cm-ai-result > :not(.cm-ai-preview):not(.cm-ai-explanation) {
+    flex-shrink: 0;
+  }
+  @keyframes cm-ai-pop {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  /* Suggestion / explanation card */
+  .cm-ai-result:empty {
+    display: none;
+  }
+  .cm-ai-result {
+    padding: 0.923em 1.077em;
+    border-bottom: 1px solid hsl(var(--border));
+    background: color-mix(in srgb, var(--cm-ai) 3%, transparent);
+  }
+  .cm-ai-result-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 0.615em;
+  }
+  .cm-ai-result-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.435em;
+    font-size: 0.885em;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--cm-ai);
+  }
+  .cm-ai-badge {
+    font-size: 0.846em;
+    font-weight: 500;
+    padding: 2px 0.727em;
+    border-radius: 999px;
+  }
+  .cm-ai-badge.is-ok {
+    color: hsl(142 64% 30%);
+    background: hsl(142 64% 40% / 0.12);
+  }
+  .cm-ai-badge.is-danger {
+    color: hsl(0 72% 42%);
+    background: hsl(0 72% 50% / 0.1);
+  }
+  .cm-ai-preview,
+  .cm-ai-explanation {
+    max-height: 15.385em;
+    overflow-y: auto;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .cm-ai-preview-tag {
+    color: hsl(var(--primary));
+    background: hsl(var(--primary) / 0.1);
+    border-radius: 4px;
+    padding: 0 2px;
+  }
+  .cm-ai-result-note {
+    margin-top: 0.667em;
+    font-size: 0.923em;
+    color: hsl(0 72% 42%);
+  }
+
+  /* Input row */
+  .cm-ai-input-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.615em;
+    padding: 0.769em 0.769em 0.769em 1.077em;
+  }
+  .cm-ai-input-row > svg {
+    flex-shrink: 0;
+    margin-top: 0.538em;
+    color: var(--cm-ai);
+  }
+  .cm-ai-input {
+    flex: 1;
+    box-sizing: border-box;
+    min-height: 2.222em;
+    padding: 0.444em 0;
+    border: none;
+    outline: none;
+    resize: none;
+    background: transparent;
+    color: hsl(var(--foreground));
+    font: inherit;
+    font-size: 1.038em;
+    line-height: 1.4;
+  }
+  .cm-ai-input {
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .cm-ai-input::placeholder {
+    color: hsl(var(--foreground) / 0.4);
+  }
+  .cm-ai-send {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.308em;
+    height: 2.308em;
+    border: none;
+    border-radius: 8px;
+    font: inherit;
+    background: var(--cm-ai);
+    color: #fff;
+    cursor: pointer;
+    transition: opacity 120ms;
+  }
+  .cm-ai-send:disabled {
+    opacity: 0.3;
+    cursor: default;
+  }
+  .cm-ai-panel.is-busy .cm-ai-input-row {
+    opacity: 0.6;
+  }
+
+  /* "AI is writing…" */
+  .cm-ai-status:empty {
+    display: none;
+  }
+  .cm-ai-status {
+    display: flex;
+    align-items: center;
+    gap: 0.64em;
+    padding: 0.64em 1.12em 0.96em;
+    font-size: 0.962em;
+    color: var(--cm-ai);
+  }
+  .cm-ai-dots {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--cm-ai);
+    box-shadow: 10px 0 0 color-mix(in srgb, var(--cm-ai) 60%, transparent), 20px 0 0 color-mix(in srgb, var(--cm-ai) 30%, transparent);
+    margin-right: 20px;
+    animation: cm-ai-pulse 900ms ease-in-out infinite;
+  }
+  @keyframes cm-ai-pulse {
+    50% {
+      opacity: 0.35;
+    }
+  }
+  .cm-ai-stop {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.333em;
+    margin-left: auto;
+    padding: 0.25em 0.667em;
+    border: 1px solid hsl(var(--border));
+    border-radius: 6px;
+    background: hsl(var(--background));
+    color: hsl(var(--foreground) / 0.7);
+    font: inherit;
+    font-size: 0.96em;
+    cursor: pointer;
+  }
+
+  /* Action list */
+  .cm-ai-menu:empty {
+    display: none;
+  }
+  .cm-ai-menu {
+    padding: 0.308em;
+    border-top: 1px solid hsl(var(--border));
+  }
+  .cm-ai-menu-heading {
+    padding: 0.545em 0.909em 0.364em;
+    font-size: 0.846em;
+    font-weight: 600;
+    color: hsl(var(--foreground) / 0.45);
+  }
+  .cm-ai-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 0.769em;
+    width: 100%;
+    padding: 0.538em 0.769em;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: hsl(var(--foreground) / 0.85);
+    font: inherit;
+    font-size: 1em;
+    text-align: left;
+    cursor: pointer;
+  }
+  .cm-ai-menu-item svg {
+    flex-shrink: 0;
+    color: hsl(var(--foreground) / 0.5);
+  }
+  .cm-ai-menu-item.is-active {
+    background: hsl(var(--foreground) / 0.06);
+    color: hsl(var(--foreground));
+  }
+  .cm-ai-menu-item.is-primary svg {
+    color: var(--cm-ai);
+  }
+  .cm-ai-menu-item.is-primary .cm-ai-menu-label {
+    font-weight: 600;
+  }
+  .cm-ai-menu-item.is-danger,
+  .cm-ai-menu-item.is-danger svg {
+    color: hsl(0 72% 45%);
+  }
+  .cm-ai-menu-label {
+    flex: 1;
+  }
+  .cm-ai-menu-hint {
+    font-size: 0.846em;
+    color: hsl(var(--foreground) / 0.4);
   }
 `;
