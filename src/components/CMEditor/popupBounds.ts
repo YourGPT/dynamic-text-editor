@@ -1,25 +1,29 @@
 // Keeps the editor's popups (the {{ menu and its pickers, the Ask AI toolbar and panel) inside the part of the
 // page where they can be seen.
 //
-// CodeMirror only keeps a popup inside the browser window. An editor in a side panel or a dialog is cut off at
-// that container's edge, so a popup next to it ran under the edge (or its scrollbar) and lost its buttons.
+// CodeMirror only keeps a popup inside the browser window. An editor in a side panel or next to one lost the
+// popup's buttons under that panel's edge (or its scrollbar). CodeMirror places its popups inside the space
+// tooltipSpace gives, each time it measures, so this gives it the visible part of the page around the editor.
 
-import { EditorView, ViewPlugin } from "@codemirror/view";
+import { EditorView, tooltips } from "@codemirror/view";
 
 /** Space kept between a popup and the edge */
 const MARGIN = 4;
-/** Below this there's no room to fit anything (the editor is scrolled out of its container): leave the popup alone */
+/** Below this there's no room to fit anything (the editor is scrolled out of its container): use the window */
 const MIN_WIDTH = 120;
 
 /**
- * The left and right edges of what can be seen around the editor: inside every container that cuts off what
- * sticks out sideways, and inside the window. Not only the nearest one: a scroll area can run under a side
- * panel and be cut off by an outer container at the panel's edge.
+ * The left and right edges of what can be seen around the editor: inside the window, and inside every container
+ * that cuts off what sticks out sideways. Not only the nearest one: a page's scroll area can run under a side
+ * panel, and the layout box around it (overflow: hidden) cuts it off at the panel's edge.
+ *
+ * A popup fixed to the window isn't really cut off by those boxes, but they mark what the page shows. The cost:
+ * inside a card narrower than a popup that hides its overflow, the popup is held to the card's width.
  */
-function visibleArea(editorBox: HTMLElement): { left: number; right: number } {
+function visibleArea(view: EditorView): { left: number; right: number } {
   let left = MARGIN;
   let right = document.documentElement.clientWidth - MARGIN;
-  for (let el = editorBox.parentElement; el && el !== document.body; el = el.parentElement) {
+  for (let el = view.dom.parentElement; el && el !== document.body; el = el.parentElement) {
     if (getComputedStyle(el).overflowX === "visible") continue;
     const elLeft = el.getBoundingClientRect().left + el.clientLeft;
     left = Math.max(left, elLeft + MARGIN);
@@ -29,59 +33,15 @@ function visibleArea(editorBox: HTMLElement): { left: number; right: number } {
   return { left, right };
 }
 
-/** Move each shown popup back inside the visible area, and narrow it when the area is narrower */
-function fitPopups(view: EditorView) {
-  // Hidden popups are parked far above (top: -10000px), and new ones have no position yet
-  const popups = Array.from(view.dom.querySelectorAll<HTMLElement>(".cm-tooltip")).filter((p) => p.style.left && p.style.top !== "-10000px");
-  if (!popups.length) return; // most changes are typing with no popup open: skip the measuring
-  // The host's box around the editor sizes the text, not the popups: start from what holds that box
-  const editorBox = view.dom.parentElement;
-  if (!editorBox) return;
-  const bounds = visibleArea(editorBox);
-  const width = bounds.right - bounds.left;
-  if (width < MIN_WIDTH) return;
-  for (const popup of popups) {
-    // Narrowed earlier and there's more room now (a side panel closed): give back the popup's own max width.
-    // Only written when it changes, since each write runs this again
-    const own = popup.dataset.ownMaxWidth;
-    if (own !== undefined && parseFloat(popup.style.maxWidth) < width - 0.5) {
-      popup.style.maxWidth = own;
-      delete popup.dataset.ownMaxWidth;
-    }
-    if (popup.getBoundingClientRect().width > width + 0.5) {
-      if (popup.dataset.ownMaxWidth === undefined) popup.dataset.ownMaxWidth = popup.style.maxWidth;
-      popup.style.maxWidth = `${width}px`;
-    }
-    const rect = popup.getBoundingClientRect();
-    const shift = rect.right > bounds.right ? rect.right - bounds.right : rect.left < bounds.left ? rect.left - bounds.left : 0;
-    // Works for both fixed and absolute popups: either way "left" moves the popup by the same amount
-    if (Math.abs(shift) > 0.5) popup.style.left = `${parseFloat(popup.style.left) - shift}px`;
-  }
-}
-
 /**
- * CodeMirror writes a popup's position whenever it measures (on scroll, resize, typing). A mutation observer runs
- * right after each write and before the page is painted, so a popup is never seen in the spot it's moved from.
- * When the editor's box changes width (a side panel opens or closes) the popup can keep its spot, so nothing is
- * written: a resize observer fits it then.
+ * Where CodeMirror may place popups: the visible area's width, and the whole window's height (a short scroll
+ * area, like a dialog's, would squeeze the popups). CodeMirror asks only while a popup is shown.
  */
-export const keepPopupsInView = ViewPlugin.fromClass(
-  class {
-    private observer: MutationObserver;
-    private resizeObserver: ResizeObserver | null = null;
-
-    constructor(view: EditorView) {
-      this.observer = new MutationObserver(() => fitPopups(view));
-      this.observer.observe(view.dom, { subtree: true, childList: true, attributes: true, attributeFilter: ["style"] });
-      if (typeof ResizeObserver !== "undefined") {
-        this.resizeObserver = new ResizeObserver(() => fitPopups(view));
-        this.resizeObserver.observe(view.dom.parentElement ?? view.dom);
-      }
-    }
-
-    destroy() {
-      this.observer.disconnect();
-      this.resizeObserver?.disconnect();
-    }
-  }
-);
+export const keepPopupsInView = tooltips({
+  tooltipSpace: (view) => {
+    const bottom = document.documentElement.clientHeight;
+    const { left, right } = visibleArea(view);
+    if (right - left < MIN_WIDTH) return { top: 0, bottom, left: 0, right: document.documentElement.clientWidth };
+    return { top: 0, bottom, left, right };
+  },
+});

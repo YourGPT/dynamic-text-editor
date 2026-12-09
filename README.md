@@ -131,7 +131,7 @@ import { CMEditor } from "dynamic-prompt-editor";
 | onSendToChat      | (request) => void                      | Adds a button that hands the selected text to your app's chat (needs `onAIEdit`)                  |
 | sendToChatLabel   | string                                 | Name of that chat on the button (default `"Chat"`)                                                |
 
-A multi-line editor can be given a max height through `className` (for example `max-h-64 overflow-auto`): the box keeps that height and the text scrolls inside it, so its popups aren't cut off. Popups also stay inside the side panels and dialogs that hold the editor.
+A multi-line editor can be given a max height through `className` (for example `max-h-64`): the box keeps that height and the text scrolls inside the editor. The box itself never scrolls or hides what sticks out (an `overflow` class on it has no effect), so the popups (the `{{` menu, Ask AI) aren't cut off. They also stay inside the scroll areas and side panels around the editor.
 
 ### Template rules
 
@@ -147,7 +147,7 @@ By default the editor knows only the Handlebars built-ins. `templateRules` tells
 | objectGroups         | { name, description }[]    | The groups offered for those helpers                                                                                   |
 | openGroups           | string[]                   | Groups whose fields can't all be listed, so any field is allowed                                                       |
 | subexpressionHelpers | { name, snippet, description }[] | Helpers offered inside an empty `( )`, like `{{#if (eq …)}}`                                                     |
-| blockHelpers         | string[]                   | Your helpers that can wrap text as `{{#name}}…{{/name}}`. When given, a block opened with any other helper is underlined |
+| blockHelpers         | string[]                   | Your helpers that can wrap text as `{{#name}}…{{/name}}`. When given, a block (or inverse section `{{^name}}`) opened with any other helper is underlined |
 | conditionHelpers     | string[]                   | Helpers that give back true or false. Used as a block, the message suggests `{{#if (name …)}}` instead                 |
 
 ```tsx
@@ -164,12 +164,12 @@ With these rules, `{{#and user.email user.phone}}Hi{{/and}}` is underlined. `and
 
 ### Checking text before saving
 
-`findInvalidBlocks` runs the same block check outside the editor, for example on Save. It returns the blocks that can't wrap text, each with its position and message:
+`findInvalidBlocks` runs the same block check outside the editor, for example on Save. It returns the blocks that can't wrap text, each with its position and message. If your `suggestions` name helpers that `rules.helpers` doesn't list, pass them too, so it finds the same blocks as the editor:
 
 ```ts
 import { findInvalidBlocks } from "dynamic-prompt-editor";
 
-const [issue] = findInvalidBlocks(text, rules);
+const [issue] = findInvalidBlocks(text, rules, suggestions);
 if (issue) showError(issue.message); // issue: { from, to, severity, message }
 ```
 

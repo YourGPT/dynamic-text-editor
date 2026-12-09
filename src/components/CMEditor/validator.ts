@@ -112,7 +112,7 @@ export function buildTemplateConfig(suggestions: Array<{ value: string; type?: s
   const openRoots = new Set(rules.openGroups || []);
   const namedOptionHelpers = rules.namedOptionHelpers || {};
   const isNamedOnly = (name: string) => ownValue(namedOptionHelpers, name) !== undefined;
-  const knownHelpers = new Set([...BUILTIN_HELPERS, ...(rules.helpers || []), ...Object.keys(namedOptionHelpers)]);
+  const knownHelpers = new Set([...BUILTIN_HELPERS, ...(rules.helpers || []), ...Object.keys(namedOptionHelpers), ...(rules.blockHelpers || []), ...(rules.conditionHelpers || [])]);
   for (const s of suggestions) {
     const value = (s.value || "").trim();
     const path = value.match(/^([A-Za-z_]\w*)\.\S/);
@@ -166,30 +166,41 @@ export function buildTemplateConfig(suggestions: Array<{ value: string; type?: s
 }
 
 /**
- * Why {{#name …}} can't wrap text, or null when it can. Only checked when the rules list the block helpers,
- * and only for helpers the editor knows (an unknown name gets its own message).
+ * Why {{#name …}} (or the inverse section {{^name …}}) can't wrap text, or null when it can. Only checked when the
+ * rules list the block helpers, and only for helpers the editor knows (an unknown name gets its own message).
  */
-function notABlockMessage(name: string, config: TemplateConfig): string | null {
+function notABlockMessage(name: string, sign: "#" | "^", config: TemplateConfig): string | null {
   if (!config.blockHelpers || BUILTIN_BLOCK_HELPERS.includes(name) || config.blockHelpers.includes(name) || !config.knownHelpers.includes(name)) return null;
   if (config.conditionHelpers.includes(name)) {
-    return `{{#${name} …}} can't wrap text: ${name} only gives back true or false, so this block prints that instead of the text inside. To show the text only when it's true, write {{#if (${name} …)}}…{{/if}}.`;
+    const fix = sign === "^" ? `To show the text only when it's false, write {{#unless (${name} …)}}…{{/unless}}.` : `To show the text only when it's true, write {{#if (${name} …)}}…{{/if}}.`;
+    return `{{${sign}${name} …}} can't wrap text: ${name} only gives back true or false, so this block prints that instead of the text inside. ${fix}`;
   }
-  return `{{#${name} …}} can't wrap text: ${name} only gives back a value, so this block prints that value instead of the text inside. To print the value, write {{${name} …}} without the # and remove {{/${name}}}.`;
+  return `{{${sign}${name} …}} can't wrap text: ${name} only gives back a value, so this block prints that value instead of the text inside. To print the value, write {{${name} …}} without the ${sign} and remove {{/${name}}}.`;
+}
+
+/** The sign that opens a block in a tag's trimmed content ({{#x}}, or the inverse section {{^x}}), or null */
+function blockSign(trimmed: string): "#" | "^" | null {
+  if (trimmed.startsWith("#")) return "#";
+  // A bare {{^}} is an else
+  if (trimmed.startsWith("^") && trimmed.slice(1).trim()) return "^";
+  return null;
 }
 
 /**
  * The {{#name …}} blocks in a text whose helper can't wrap text (see TemplateRules.blockHelpers), with the
  * message the editor shows for each. For checking a text outside the editor, for example before saving it.
+ * Pass the editor's suggestions too when they name helpers that the rules don't, so both find the same blocks.
  */
-export function findInvalidBlocks(text: string, rules: TemplateRules = {}): TemplateIssue[] {
-  const config = buildTemplateConfig([], true, rules);
+export function findInvalidBlocks(text: string, rules: TemplateRules = {}, suggestions: Array<{ value: string; type?: string }> = []): TemplateIssue[] {
+  const config = buildTemplateConfig(suggestions, true, rules);
   const issues: TemplateIssue[] = [];
   for (const tag of scanTags(text)) {
     if (!tag.closed) continue;
     if (text[tag.from - 1] === "\\" && text[tag.from - 2] !== "\\") continue; // \{{ … }} is plain text
     const trimmed = tag.content.trim().replace(/^~|~$/g, "").trim();
-    if (!trimmed.startsWith("#")) continue;
-    const message = notABlockMessage(tagHelperName(trimmed), config);
+    const sign = blockSign(trimmed);
+    if (!sign) continue;
+    const message = notABlockMessage(tagHelperName(trimmed), sign, config);
     if (message) issues.push({ from: tag.from, to: tag.to, severity: "error", message });
   }
   return issues;
@@ -358,7 +369,8 @@ const BREAKS_WHEN_RUN = "When this tag runs, none of the {{ }} tags in this text
 /** `now` is the time used for format previews in messages: pass the same one to compare two checks */
 export function findTemplateIssues(text: string, config: TemplateConfig, cursor: number, now: Date = new Date()): TemplateIssue[] {
   const issues: TemplateIssue[] = [];
-  const stack: Array<{ name: string; tag: TemplateTag; sawElse: boolean }> = [];
+  // notABlock: opened with a helper that can't wrap text, which has its own message (see below)
+  const stack: Array<{ name: string; tag: TemplateTag; sawElse: boolean; notABlock: boolean }> = [];
   const rootsLower = new Map(config.variableRoots.map((r) => [r.toLowerCase(), r]));
   const knownLower = new Map(config.knownVariables.map((v) => [v.toLowerCase(), v]));
   const isKnownHelper = (helper: string) => config.knownHelpers.includes(helper);
@@ -402,16 +414,19 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
     if (trimmed.startsWith("#") || (trimmed.startsWith("^") && !isElse)) {
       if (!name) breaksAll("A block needs a helper name, like {{#if …}}.");
       else {
-        stack.push({ name, tag, sawElse: false });
         // {{#and a b}}…{{/and}} prints "true" or "false", not the text inside
-        const notABlock = trimmed.startsWith("#") ? notABlockMessage(name, config) : null;
+        const sign = blockSign(trimmed);
+        const notABlock = sign ? notABlockMessage(name, sign, config) : null;
         if (notABlock) add("error", notABlock);
+        stack.push({ name, tag, sawElse: false, notABlock: !!notABlock });
       }
     } else if (trimmed.startsWith("/")) {
       const openIdx = stack.map((s) => s.name).lastIndexOf(name);
       if (openIdx !== -1) {
         // Anything opened after the matching block was never closed
-        for (const open of stack.splice(openIdx + 1)) breaksAll(`Missing {{/${open.name}}} to close this block.`, open.tag.from, open.tag.to);
+        for (const open of stack.splice(openIdx + 1)) {
+          if (!open.notABlock) breaksAll(`Missing {{/${open.name}}} to close this block.`, open.tag.from, open.tag.to);
+        }
         stack.pop();
       } else if (stack.length) {
         // Opened and closed with different names, e.g. {{#e …}} … {{/eq}}: one of the two is a typo
@@ -565,6 +580,8 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
   }
 
   for (const open of stack) {
+    // Not a block at all: its own message says how to fix it ("Missing {{/and}}" would lead the wrong way)
+    if (open.notABlock) continue;
     issues.push({ from: open.tag.from, to: open.tag.to, severity: "error", message: `Missing {{/${open.name}}} to close this block. ${BREAKS_ALL}` });
   }
 

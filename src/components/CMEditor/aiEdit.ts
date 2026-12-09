@@ -5,7 +5,7 @@
 
 import { closeCompletion } from "@codemirror/autocomplete";
 import { EditorSelection, EditorState, Facet, StateEffect, StateField } from "@codemirror/state";
-import { Decoration, EditorView, showTooltip, Tooltip, TooltipView, ViewPlugin, ViewUpdate } from "@codemirror/view";
+import { Decoration, EditorView, repositionTooltips, showTooltip, Tooltip, TooltipView, ViewPlugin, ViewUpdate } from "@codemirror/view";
 import { scanTags, tagHelperName } from "./templateTags";
 import { findTemplateIssues, getTemplateIssues, TemplateIssue, templateConfigFacet } from "./validator";
 
@@ -435,21 +435,24 @@ const coverWatcher = ViewPlugin.fromClass(
       this.view.requestMeasure({ key: this, read: () => this.read(), write: (covered) => this.write(covered) });
     }
 
-    /** Anchor position of each AI box, keyed by the box's class */
-    private anchors(): Array<{ box: string; pos: number }> {
+    /**
+     * Anchor position of each AI box, keyed by the box's class. atStart: the box sits at the start of the text,
+     * so where a line wraps right there, the text to check is the one after the anchor, not before it.
+     */
+    private anchors(): Array<{ box: string; pos: number; atStart: boolean }> {
       const { state } = this.view;
-      const list: Array<{ box: string; pos: number }> = [];
+      const list: Array<{ box: string; pos: number; atStart: boolean }> = [];
       const panel = state.field(panelField, false);
-      if (panel) list.push({ box: "cm-ai-panel", pos: panel.range.atStart ? panel.range.from : panel.range.to });
+      if (panel) list.push({ box: "cm-ai-panel", pos: panel.range.atStart ? panel.range.from : panel.range.to, atStart: !!panel.range.atStart });
       const target = toolbarTarget(state);
-      if (target) list.push({ box: "cm-ai-toolbar", pos: target.atStart ? target.from : target.to });
+      if (target) list.push({ box: "cm-ai-toolbar", pos: target.atStart ? target.from : target.to, atStart: target.atStart });
       return list;
     }
 
     private read(): Map<string, boolean> {
       const covered = new Map<string, boolean>();
-      for (const { box, pos } of this.anchors()) {
-        const at = this.view.coordsAtPos(pos, pos > 0 ? -1 : 1);
+      for (const { box, pos, atStart } of this.anchors()) {
+        const at = this.view.coordsAtPos(pos, atStart || pos === 0 ? 1 : -1);
         if (!at) continue; // off screen: CodeMirror already hides it
         const x = Math.min(Math.max(at.left, 0), window.innerWidth - 1);
         const y = (at.top + at.bottom) / 2;
@@ -510,7 +513,9 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
   const dom = el("div", "cm-ai-panel");
   setUIScale(dom, view);
   // No wider than a narrow editor (like a side panel), but never cramped
-  dom.style.maxWidth = `min(calc(100vw - 32px), ${Math.max(Math.round(view.dom.getBoundingClientRect().width), 320)}px)`;
+  const ownMaxWidth = `min(calc(100vw - 32px), ${Math.max(Math.round(view.dom.getBoundingClientRect().width), 320)}px)`;
+  dom.style.maxWidth = ownMaxWidth;
+  let room = 0; // the width of the space it was last placed in
   // Focusable itself, so a click on its text (to read or select the suggestion) keeps the focus inside the
   // editor instead of moving it to the page: that would fire the host's onBlur and stop the keys below
   dom.tabIndex = -1;
@@ -836,7 +841,16 @@ function createPanel(view: EditorView, range: PanelRange): TooltipView {
     },
     // Without room for the whole panel the editor sizes it to the free space, which doesn't
     // count our 6px gap from the text: shrink by the gap so the bottom (or top) stays on screen
-    positioned: () => {
+    positioned: (space) => {
+      // And no wider than the room around the editor (see keepPopupsInView): when the panel didn't fit,
+      // CodeMirror put it at the room's left edge, so narrowing it makes it fit. Placed again after a change
+      // in width, since CodeMirror placed it with the old one
+      const width = Math.round(space.right - space.left);
+      if (width !== room) {
+        room = width;
+        dom.style.maxWidth = `min(${ownMaxWidth}, ${width}px)`;
+        repositionTooltips(view);
+      }
       if (!dom.style.height) return;
       dom.style.height = `${parseFloat(dom.style.height) - PANEL_GAP}px`;
       if (dom.classList.contains("cm-tooltip-above")) dom.style.top = `${parseFloat(dom.style.top) + PANEL_GAP}px`;
