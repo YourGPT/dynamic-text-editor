@@ -147,7 +147,7 @@ By default the editor knows only the Handlebars built-ins. `templateRules` tells
 | objectGroups         | { name, description }[]    | The groups offered for those helpers                                                                                   |
 | openGroups           | string[]                   | Groups whose fields can't all be listed, so any field is allowed                                                       |
 | subexpressionHelpers | { name, snippet, description }[] | Helpers offered inside an empty `( )`, like `{{#if (eq …)}}`                                                     |
-| blockHelpers         | string[]                   | Your helpers that can wrap text as `{{#name}}…{{/name}}`. When given, a block (or inverse section `{{^name}}`) opened with any other helper is underlined |
+| blockHelpers         | string[]                   | Your helpers that can wrap text as `{{#name}}…{{/name}}`. When given, a block (or inverse section `{{^name}}`) opened with any other known helper is underlined. Known: listed in `helpers`, `conditionHelpers` or the suggestions. Other names aren't checked, since `{{#items}}…{{/items}}` can be a variable |
 | conditionHelpers     | string[]                   | Helpers that give back true or false. Used as a block, the message suggests `{{#if (name …)}}` instead                 |
 
 ```tsx

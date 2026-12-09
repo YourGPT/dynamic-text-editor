@@ -193,17 +193,18 @@ function blockSign(trimmed: string): "#" | "^" | null {
  */
 export function findInvalidBlocks(text: string, rules: TemplateRules = {}, suggestions: Array<{ value: string; type?: string }> = []): TemplateIssue[] {
   const config = buildTemplateConfig(suggestions, true, rules);
-  const issues: TemplateIssue[] = [];
+  const spots = new Set<string>();
   for (const tag of scanTags(text)) {
     if (!tag.closed) continue;
     if (text[tag.from - 1] === "\\" && text[tag.from - 2] !== "\\") continue; // \{{ … }} is plain text
     const trimmed = tag.content.trim().replace(/^~|~$/g, "").trim();
     const sign = blockSign(trimmed);
-    if (!sign) continue;
-    const message = notABlockMessage(tagHelperName(trimmed), sign, config);
-    if (message) issues.push({ from: tag.from, to: tag.to, severity: "error", message });
+    if (sign && notABlockMessage(tagHelperName(trimmed), sign, config)) spots.add(`${tag.from}:${tag.to}`);
   }
-  return issues;
+  if (!spots.size) return [];
+  // The editor's message for each of those tags, so Save says what hovering it says (it may be a worse
+  // problem on the same tag, like a missing {{/x}})
+  return findTemplateIssues(text, config, -1).filter((issue) => spots.has(`${issue.from}:${issue.to}`));
 }
 
 /** Number of single-letter edits between two words (for "did you mean") */
@@ -369,8 +370,12 @@ const BREAKS_WHEN_RUN = "When this tag runs, none of the {{ }} tags in this text
 /** `now` is the time used for format previews in messages: pass the same one to compare two checks */
 export function findTemplateIssues(text: string, config: TemplateConfig, cursor: number, now: Date = new Date()): TemplateIssue[] {
   const issues: TemplateIssue[] = [];
-  // notABlock: opened with a helper that can't wrap text, which has its own message (see below)
-  const stack: Array<{ name: string; tag: TemplateTag; sawElse: boolean; notABlock: boolean }> = [];
+  // notABlock: why the helper it was opened with can't wrap text (see notABlockMessage), or null
+  const stack: Array<{ name: string; tag: TemplateTag; sawElse: boolean; notABlock: string | null }> = [];
+  // An unclosed block breaks the whole text. When its helper can't wrap text either, say both: adding only the
+  // missing {{/x}} would still print the helper's value
+  const missingClose = (open: (typeof stack)[number]) =>
+    open.notABlock ? `${open.notABlock} It's also missing {{/${open.name}}}.` : `Missing {{/${open.name}}} to close this block.`;
   const rootsLower = new Map(config.variableRoots.map((r) => [r.toLowerCase(), r]));
   const knownLower = new Map(config.knownVariables.map((v) => [v.toLowerCase(), v]));
   const isKnownHelper = (helper: string) => config.knownHelpers.includes(helper);
@@ -418,15 +423,13 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
         const sign = blockSign(trimmed);
         const notABlock = sign ? notABlockMessage(name, sign, config) : null;
         if (notABlock) add("error", notABlock);
-        stack.push({ name, tag, sawElse: false, notABlock: !!notABlock });
+        stack.push({ name, tag, sawElse: false, notABlock });
       }
     } else if (trimmed.startsWith("/")) {
       const openIdx = stack.map((s) => s.name).lastIndexOf(name);
       if (openIdx !== -1) {
         // Anything opened after the matching block was never closed
-        for (const open of stack.splice(openIdx + 1)) {
-          if (!open.notABlock) breaksAll(`Missing {{/${open.name}}} to close this block.`, open.tag.from, open.tag.to);
-        }
+        for (const open of stack.splice(openIdx + 1)) breaksAll(missingClose(open), open.tag.from, open.tag.to);
         stack.pop();
       } else if (stack.length) {
         // Opened and closed with different names, e.g. {{#e …}} … {{/eq}}: one of the two is a typo
@@ -580,9 +583,7 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
   }
 
   for (const open of stack) {
-    // Not a block at all: its own message says how to fix it ("Missing {{/and}}" would lead the wrong way)
-    if (open.notABlock) continue;
-    issues.push({ from: open.tag.from, to: open.tag.to, severity: "error", message: `Missing {{/${open.name}}} to close this block. ${BREAKS_ALL}` });
+    issues.push({ from: open.tag.from, to: open.tag.to, severity: "error", message: `${missingClose(open)} ${BREAKS_ALL}` });
   }
 
   // Hovering shows one message per spot, so when two land on the same text keep the most serious
