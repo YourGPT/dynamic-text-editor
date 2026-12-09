@@ -5,6 +5,7 @@ import { EditorView, Decoration, DecorationSet, keymap, ViewPlugin, WidgetType }
 import { autocompletion, startCompletion, completionKeymap, completionStatus, closeCompletion } from "@codemirror/autocomplete";
 import { categoryField, createCompletionSource, EditorSuggestion, menuHeaderPlugin, menuSearchField, openPickerOnClick, renderMenuOption, shouldOpenMenu } from "./completion";
 import { buildTemplateConfig, templateConfigFacet, templateIssuesField, TemplateRules } from "./validator";
+import { keepPopupsInView } from "./popupBounds";
 import { aiEditExtension, aiEditFacet, AIEditHandler, sendToChatFacet, SendToChatHandler } from "./aiEdit";
 import { syntaxHighlighting, HighlightStyle } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -162,7 +163,7 @@ interface CMEditorProps {
 }
 
 export type { AIEditHandler, AIEditRequest, AIEditMode, SendToChatHandler, SendToChatRequest } from "./aiEdit";
-export type { TemplateRules } from "./validator";
+export type { TemplateRules, TemplateIssue } from "./validator";
 export type { ObjectGroup, SubexpressionHelper } from "./pickers";
 
 export interface CMEditorRef {
@@ -465,6 +466,8 @@ export const CMEditor = memo(
         // "Edit with AI" on selected text (only when the host passes onAIEdit)
         aiEditCompartment.of(onAIEdit ? aiEditFacet.of((request, signal) => aiEditRef.current!(request, signal)) : []),
         aiEditExtension,
+        // Popups stay inside the side panel or dialog the editor sits in, not only inside the window
+        keepPopupsInView,
         focusLeaveWatcher((view) => onBlurRef.current?.({ target: { value: view.state.doc.toString() } }), true),
         sendToChatCompartment.of(sendToChatExtension(!!onSendToChat, sendToChatLabel)),
 
@@ -763,6 +766,19 @@ export const CMEditor = memo(
 );
 
 const EditorContainer = styled.div`
+  /* Hosts often size the editor with a max height and overflow: auto on this box. The popups (the {{ menu,
+     Ask AI) can be drawn inside the editor, so a box that scrolls would cut them off. Keep the box's height,
+     but let the text scroll inside the editor so the box itself never clips. */
+  &:not(.single-line) {
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+  }
+  &:not(.single-line) > .cm-editor {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
   .cm-focused {
     border: none;
     outline: none;
@@ -1302,7 +1318,7 @@ const EditorContainer = styled.div`
     border-radius: 3px;
   }
 
-  /* Toolbar under selected text */
+  /* Toolbar next to selected text */
   .cm-editor:not(.cm-focused) .cm-ai-toolbar {
     display: none;
   }
@@ -1320,8 +1336,9 @@ const EditorContainer = styled.div`
     box-shadow: 0 8px 24px -8px rgba(15, 23, 42, 0.25), 0 2px 4px rgba(15, 23, 42, 0.06);
     animation: cm-ai-pop 120ms ease-out;
   }
-  /* Above a clicked block: lift it off the text (the editor sets "top", so a negative margin moves it) */
-  .cm-ai-toolbar.is-above {
+  /* Above the text (a clicked block, a selection made upwards, or no room below): lift it off the text
+     (the editor sets "top", so a negative margin moves it) */
+  .cm-ai-toolbar.cm-tooltip-above {
     margin-top: -6px;
   }
   .cm-ai-toolbar button {
