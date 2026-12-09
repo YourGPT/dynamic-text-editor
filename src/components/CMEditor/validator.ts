@@ -41,6 +41,17 @@ export interface TemplateRules {
   openGroups?: string[];
   /** Helpers offered inside an empty ( ), like {{#if (eq …)}} */
   subexpressionHelpers?: SubexpressionHelper[];
+  /**
+   * Helpers that can wrap text as {{#name …}}…{{/name}}, besides the Handlebars built-ins (if, unless, each, with).
+   * When given, a block opened with any other helper is underlined: such a helper only gives back a value, so the
+   * block prints that value instead of the text inside.
+   */
+  blockHelpers?: string[];
+  /**
+   * Helpers that give back true or false, like and, or, not. Used in a block by mistake, the message tells the
+   * user to write {{#if (name …)}}…{{/if}} instead of removing the #.
+   */
+  conditionHelpers?: string[];
 }
 
 export interface TemplateConfig extends PickerRules {
@@ -61,10 +72,16 @@ export interface TemplateConfig extends PickerRules {
   defaultDateFormat?: string;
   objectGroups: ObjectGroup[];
   subexpressionHelpers: SubexpressionHelper[];
+  /** Helpers that can wrap text in a block; null when the rules don't say, so blocks aren't checked */
+  blockHelpers: string[] | null;
+  /** Helpers that give back true or false */
+  conditionHelpers: string[];
 }
 
 // Helpers built into Handlebars
 const BUILTIN_HELPERS = ["if", "unless", "each", "with", "lookup", "log"];
+// The built-ins that wrap text in a block
+const BUILTIN_BLOCK_HELPERS = ["if", "unless", "each", "with"];
 
 const DEFAULT_CONFIG: TemplateConfig = {
   validate: true,
@@ -79,6 +96,8 @@ const DEFAULT_CONFIG: TemplateConfig = {
   namedOptionHelpers: {},
   objectGroups: [],
   subexpressionHelpers: [],
+  blockHelpers: null,
+  conditionHelpers: [],
 };
 
 export const templateConfigFacet = Facet.define<TemplateConfig, TemplateConfig>({
@@ -141,7 +160,39 @@ export function buildTemplateConfig(suggestions: Array<{ value: string; type?: s
     namedOptionHelpers,
     objectGroups: rules.objectGroups || [],
     subexpressionHelpers: rules.subexpressionHelpers || [],
+    blockHelpers: rules.blockHelpers || null,
+    conditionHelpers: rules.conditionHelpers || [],
   };
+}
+
+/**
+ * Why {{#name …}} can't wrap text, or null when it can. Only checked when the rules list the block helpers,
+ * and only for helpers the editor knows (an unknown name gets its own message).
+ */
+function notABlockMessage(name: string, config: TemplateConfig): string | null {
+  if (!config.blockHelpers || BUILTIN_BLOCK_HELPERS.includes(name) || config.blockHelpers.includes(name) || !config.knownHelpers.includes(name)) return null;
+  if (config.conditionHelpers.includes(name)) {
+    return `{{#${name} …}} can't wrap text: ${name} only gives back true or false, so this block prints that instead of the text inside. To show the text only when it's true, write {{#if (${name} …)}}…{{/if}}.`;
+  }
+  return `{{#${name} …}} can't wrap text: ${name} only gives back a value, so this block prints that value instead of the text inside. To print the value, write {{${name} …}} without the # and remove {{/${name}}}.`;
+}
+
+/**
+ * The {{#name …}} blocks in a text whose helper can't wrap text (see TemplateRules.blockHelpers), with the
+ * message the editor shows for each. For checking a text outside the editor, for example before saving it.
+ */
+export function findInvalidBlocks(text: string, rules: TemplateRules = {}): TemplateIssue[] {
+  const config = buildTemplateConfig([], true, rules);
+  const issues: TemplateIssue[] = [];
+  for (const tag of scanTags(text)) {
+    if (!tag.closed) continue;
+    if (text[tag.from - 1] === "\\" && text[tag.from - 2] !== "\\") continue; // \{{ … }} is plain text
+    const trimmed = tag.content.trim().replace(/^~|~$/g, "").trim();
+    if (!trimmed.startsWith("#")) continue;
+    const message = notABlockMessage(tagHelperName(trimmed), config);
+    if (message) issues.push({ from: tag.from, to: tag.to, severity: "error", message });
+  }
+  return issues;
 }
 
 /** Number of single-letter edits between two words (for "did you mean") */
@@ -350,7 +401,12 @@ export function findTemplateIssues(text: string, config: TemplateConfig, cursor:
     // {{#x}} opens a block, and so does an inverse section {{^x}} (a bare {{^}} is an else)
     if (trimmed.startsWith("#") || (trimmed.startsWith("^") && !isElse)) {
       if (!name) breaksAll("A block needs a helper name, like {{#if …}}.");
-      else stack.push({ name, tag, sawElse: false });
+      else {
+        stack.push({ name, tag, sawElse: false });
+        // {{#and a b}}…{{/and}} prints "true" or "false", not the text inside
+        const notABlock = trimmed.startsWith("#") ? notABlockMessage(name, config) : null;
+        if (notABlock) add("error", notABlock);
+      }
     } else if (trimmed.startsWith("/")) {
       const openIdx = stack.map((s) => s.name).lastIndexOf(name);
       if (openIdx !== -1) {

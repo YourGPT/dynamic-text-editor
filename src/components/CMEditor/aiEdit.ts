@@ -69,6 +69,8 @@ interface PanelRange {
   to: number;
   /** Quick action to run as soon as the panel opens */
   autoRun?: AIEditMode;
+  /** Open above the start of the text instead of below its end, where the toolbar was (see toolbarTarget) */
+  atStart?: boolean;
 }
 
 const openPanelEffect = StateEffect.define<PanelRange>();
@@ -97,11 +99,11 @@ const panelField = StateField.define<{ range: PanelRange; tooltip: Tooltip } | n
 
 const targetMark = Decoration.mark({ class: "cm-ai-target" });
 
-function openPanel(view: EditorView, target: { from: number; to: number }, autoRun?: AIEditMode): boolean {
+function openPanel(view: EditorView, target: { from: number; to: number; atStart?: boolean }, autoRun?: AIEditMode): boolean {
   if (!view.state.facet(aiEditFacet) || target.from === target.to) return false;
   // The variable / timezone picker would otherwise stay open next to the panel
   closeCompletion(view);
-  view.dispatch({ effects: openPanelEffect.of({ from: target.from, to: target.to, autoRun }) });
+  view.dispatch({ effects: openPanelEffect.of({ from: target.from, to: target.to, autoRun, atStart: target.atStart }) });
   return true;
 }
 
@@ -301,15 +303,20 @@ function newErrors(state: EditorState, from: number, to: number, replacement: st
   return after.filter((i) => (i.to > from && i.from < end) || !oldMessages.has(i.message));
 }
 
-// ── Toolbar under the selection ─────────────────────────────────────────────
+// ── Toolbar next to the selection ───────────────────────────────────────────
 
-/** What the toolbar acts on: the selected text, or the {{ }} block the user clicked into */
-function toolbarTarget(state: EditorState): { from: number; to: number; clicked: boolean } | null {
+/**
+ * What the toolbar acts on: the selected text, or the {{ }} block the user clicked into. atStart: show the toolbar
+ * (and the panel it opens) above the start instead of below the end. A selection made upwards ends at its start,
+ * where the mouse or cursor is; below its end the toolbar could be scrolled out of sight. A clicked block puts it
+ * above too, since the variable picker opens below the cursor.
+ */
+function toolbarTarget(state: EditorState): { from: number; to: number; clicked: boolean; atStart: boolean } | null {
   if (!state.facet(aiEditFacet) || state.field(panelField, false) || state.field(selectingField, false)) return null;
   const sel = state.selection.main;
-  if (!sel.empty) return state.sliceDoc(sel.from, sel.to).trim() ? { from: sel.from, to: sel.to, clicked: false } : null;
+  if (!sel.empty) return state.sliceDoc(sel.from, sel.to).trim() ? { from: sel.from, to: sel.to, clicked: false, atStart: sel.head < sel.anchor } : null;
   const clicked = state.field(clickTargetField, false);
-  return clicked ? { ...clicked, clicked: true } : null;
+  return clicked ? { ...clicked, clicked: true, atStart: true } : null;
 }
 
 function hasProblemsIn(state: EditorState, from: number, to: number): boolean {
@@ -320,14 +327,13 @@ function toolbarTooltip(state: EditorState): Tooltip | null {
   const target = toolbarTarget(state);
   if (!target) return null;
   const hasProblems = hasProblemsIn(state, target.from, target.to);
-  const range = { from: target.from, to: target.to };
+  const range = { from: target.from, to: target.to, atStart: target.atStart };
   return {
-    // Above a clicked block (the variable picker opens below the cursor); below a selection
-    pos: target.clicked ? target.from : target.to,
-    above: target.clicked,
+    pos: target.atStart ? target.from : target.to,
+    above: target.atStart,
     arrow: false,
     create: (view) => {
-      const dom = el("div", `cm-ai-toolbar${target.clicked ? " is-above" : ""}`);
+      const dom = el("div", "cm-ai-toolbar");
       setUIScale(dom, view);
       dom.setAttribute("role", "toolbar");
       // Keep the editor focused (and the selection) while clicking
@@ -373,7 +379,7 @@ function toolbarTooltip(state: EditorState): Tooltip | null {
 function toolbarKey(state: EditorState): string {
   const target = toolbarTarget(state);
   if (!target) return "";
-  return `${target.from}:${target.to}:${target.clicked}:${hasProblemsIn(state, target.from, target.to)}:${state.facet(sendToChatFacet)?.label ?? ""}`;
+  return `${target.from}:${target.to}:${target.clicked}:${target.atStart}:${hasProblemsIn(state, target.from, target.to)}:${state.facet(sendToChatFacet)?.label ?? ""}`;
 }
 
 const toolbarField = StateField.define<{ key: string; tooltip: Tooltip | null }>({
@@ -434,9 +440,9 @@ const coverWatcher = ViewPlugin.fromClass(
       const { state } = this.view;
       const list: Array<{ box: string; pos: number }> = [];
       const panel = state.field(panelField, false);
-      if (panel) list.push({ box: "cm-ai-panel", pos: panel.range.to });
+      if (panel) list.push({ box: "cm-ai-panel", pos: panel.range.atStart ? panel.range.from : panel.range.to });
       const target = toolbarTarget(state);
-      if (target) list.push({ box: "cm-ai-toolbar", pos: target.clicked ? target.from : target.to });
+      if (target) list.push({ box: "cm-ai-toolbar", pos: target.atStart ? target.from : target.to });
       return list;
     }
 
@@ -472,8 +478,9 @@ const coverWatcher = ViewPlugin.fromClass(
 
 function panelTooltip(range: PanelRange): Tooltip {
   return {
-    pos: range.to,
-    above: false,
+    // Where the toolbar was, so it opens where the user is looking (CodeMirror flips it when there's no room)
+    pos: range.atStart ? range.from : range.to,
+    above: !!range.atStart,
     arrow: false,
     create: (view) => createPanel(view, range),
   };

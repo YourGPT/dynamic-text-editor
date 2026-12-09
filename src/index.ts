@@ -9,5 +9,7 @@ export type { DynamicTextEditorProps, DynamicTextEditorRef, BaseEditorItem } fro
 
 // Export CodeMirror Editor components
 export { CMEditor } from "./components/CMEditor";
-export type { CMEditorRef, AIEditHandler, AIEditRequest, AIEditMode, SendToChatHandler, SendToChatRequest, TemplateRules, ObjectGroup, SubexpressionHelper } from "./components/CMEditor";
+// Checks a text outside the editor, for example before saving it
+export { findInvalidBlocks } from "./components/CMEditor/validator";
+export type { CMEditorRef, AIEditHandler, AIEditRequest, AIEditMode, SendToChatHandler, SendToChatRequest, TemplateRules, TemplateIssue, ObjectGroup, SubexpressionHelper } from "./components/CMEditor";
 export { CMEditorDemo } from "./components/CMEditorDemo";
