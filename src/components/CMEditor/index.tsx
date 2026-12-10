@@ -982,18 +982,16 @@ const EditorContainer = styled.div`
   }
 
   .cm-menu-header {
-    padding: 0.571em 0.571em 0.429em;
     border-bottom: 1px solid hsl(var(--border));
     background-color: hsl(var(--background));
   }
 
+  /* The search field: a plain row on the menu's own background, not a boxed or tinted input */
   .cm-menu-search {
     display: flex;
     align-items: center;
     gap: 0.462em;
-    padding: 0.385em 0.615em;
-    border: 1px solid hsl(var(--border));
-    border-radius: 6px;
+    padding: 0.385em 0.769em;
     font-size: 0.929em;
     color: hsl(var(--foreground) / 0.5);
 
@@ -1005,6 +1003,7 @@ const EditorContainer = styled.div`
   .cm-menu-input {
     flex: 1;
     min-width: 0;
+    height: 1.231em; /* 16px: an input's own default line height would make the row taller */
     border: none;
     outline: none;
     background: transparent;
@@ -1017,8 +1016,9 @@ const EditorContainer = styled.div`
     color: hsl(var(--foreground) / 0.5);
   }
 
-  .cm-menu-search:focus-within {
-    border-color: hsl(var(--primary) / 0.6);
+  /* The icon takes the accent while it's typed in */
+  .cm-menu-search:focus-within svg {
+    color: hsl(var(--primary));
   }
 
   .cm-menu-query {
@@ -1045,7 +1045,7 @@ const EditorContainer = styled.div`
 
   .cm-menu-chips-row {
     position: relative;
-    margin-top: 0.429em;
+    margin: 0.286em 0.571em; /* 4px 8px */
   }
 
   .cm-menu-chips-arrow {
@@ -1057,7 +1057,7 @@ const EditorContainer = styled.div`
     padding: 0;
     border: none;
     font: inherit;
-    font-size: 1.286em;
+    font-size: 1.143em; /* 16px, in step with the smaller chips */
     line-height: 1;
     color: hsl(var(--foreground) / 0.7);
     cursor: pointer;
@@ -1097,9 +1097,9 @@ const EditorContainer = styled.div`
   .cm-menu-chip {
     flex-shrink: 0;
     font: inherit;
-    font-size: 0.857em;
+    font-size: 0.786em; /* 11px: small pills, sized for a dropdown */
     line-height: 1;
-    padding: 0.417em 0.667em;
+    padding: 0.273em 0.636em; /* 3px 7px: 19px tall */
     border: 1px solid hsl(var(--border));
     border-radius: 9999px;
     background: transparent;
@@ -1118,7 +1118,7 @@ const EditorContainer = styled.div`
   }
 
   .cm-menu-hint {
-    margin-top: 0.364em;
+    padding: 0.273em 0.909em 0.364em; /* lines up with the search icon */
     font-size: 0.786em;
     color: hsl(var(--foreground) / 0.5);
   }
